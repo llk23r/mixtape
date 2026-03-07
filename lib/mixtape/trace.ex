@@ -27,8 +27,8 @@ defmodule Mixtape.Trace do
     state_before = Mixtape.call("mixtape.agent", "ask", [pid])
     source = Mixtape.call("mixtape.agent", "get-source", [pid])
 
-    if source == nil or source == :undefined do
-      raise "Cannot trace agent — no handler source stored. Use Mixtape.Agent.become/2 to install handler from string."
+    if source == nil or source == :undefined or source == "<compiled>" do
+      raise "Cannot trace agent — handler installed without source. Use Mixtape.Agent.become/2 or swap-from-string to enable tracing."
     end
 
     # Instrument source → traced handler function

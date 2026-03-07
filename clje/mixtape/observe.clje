@@ -124,8 +124,8 @@
   (let [pid (#erl mixtape.registry/resolve agent)
         state-before (mixtape.agent/ask pid)
         source (mixtape.agent/get-source pid)]
-    (when (nil? source)
-      (throw "Cannot trace agent — no handler source stored."))
+    (when (or (nil? source) (= source "<compiled>"))
+      (throw "Cannot trace agent — handler installed without source. Use swap-from-string to enable tracing."))
     (let [traced-fn (#erl mixtape.trace/instrument-source source)
           _ (#erl mixtape.trace/start-trace!)
           t0 (now-us)
