@@ -1000,6 +1000,34 @@
                       (if (:recording s) " [RECORDING]" "")))))
     ss))
 
+(defn export!
+  "Start Prometheus metrics exporter on HTTP port.
+
+   (export!)                     port 9568
+   (export! 9090)                custom port
+
+   Then: curl localhost:9568/metrics
+   Or configure Prometheus to scrape it."
+  ([] (export! 9568))
+  ([port]
+   (Elixir.Mixtape.Instruments.Exporter/start #erl[#erl[:port port]])
+   (println (str "  exporting metrics on http://localhost:" port "/metrics"))))
+
+(defn unexport!
+  "Stop the Prometheus exporter.
+
+   (unexport!)"
+  []
+  (Elixir.Mixtape.Instruments.Exporter/stop)
+  (println "  exporter stopped"))
+
+(defn metrics
+  "Print current metrics (same as what Prometheus scrapes).
+
+   (metrics)"
+  []
+  (println (Elixir.Mixtape.Instruments.Exporter/collect)))
+
 (defn save
   "Save all agents to a file. Serializes state, source, version, crashes, knowledge.
 
@@ -1114,6 +1142,10 @@ Mixtape REPL — available verbs:
   (rec \"label\" [:agents])         Record specific agents
   (stop-rec id)                   Stop + show session stats
   (sessions)                      List all sessions
+  (export!)                       Start Prometheus /metrics on :9568
+  (export! 9090)                  Custom port
+  (unexport!)                     Stop exporter
+  (metrics)                       Print metrics (same as /metrics)
 
   LLM API
   (context :name)               Full structured context for LLM (one map)
