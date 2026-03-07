@@ -377,6 +377,104 @@
           (println (str "  " agent-name " → " pid (if alive "" " (DEAD)"))))))
     (count entries)))
 
+(defn catalog
+  "List all agents with rich summaries (version, msgs, crashes, memory, state preview).
+   Single call — no N+1. Everything a GUI list-view needs.
+
+   (catalog)"
+  []
+  (let [items (Elixir.Mixtape.Catalog/list)]
+    (if (empty? items)
+      (println "  (no agents)")
+      (doseq [a items]
+        (println (str "  " (:name a)
+                      "  v" (:version a)
+                      "  " (:msgs_processed a) " msgs"
+                      "  " (:crash_count a) " crashes"
+                      "  " (:memory_bytes a) " bytes"
+                      (if (:alive a) "" "  DEAD")))
+        (println (str "    state: " (:state_preview a)))
+        (when (:source_preview a)
+          (println (str "    src:   " (:source_preview a))))))
+    items))
+
+(defn- print-shape
+  "Pretty-print a shape node from Introspect."
+  [node indent]
+  (let [pad (apply str (repeat indent "  "))]
+    (cond
+      ;; Container with children
+      (contains? node :children)
+      (do
+        (println (str pad (name (:type node)) " (" (:count node) " items)"))
+        (doseq [child (:children node)]
+          (let [label (cond
+                        (contains? child :key) (str (:key child) ": ")
+                        (contains? child :index) (str "[" (:index child) "] ")
+                        :else "")]
+            (if (:expandable child)
+              (println (str pad "  " label (name (:type child))
+                            " (" (:count child) ")"
+                            (when (:preview child)
+                              (str "  " (:preview child)))))
+              (println (str pad "  " label (pr-str (:value child))))))))
+
+      ;; Leaf value
+      :else
+      (println (str pad (name (:type node)) " = " (pr-str (:value node)))))))
+
+(defn describe
+  "Typed state shape description for tree-views.
+   Returns expandable nodes with type, count, children, preview.
+
+   (describe :counter)              full state shape
+   (describe :counter [:config])    drill into nested path"
+  ([agent]
+   (let [d (Elixir.Mixtape.Introspect/describe agent)]
+     (print-shape d 0)
+     d))
+  ([agent path]
+   (let [d (Elixir.Mixtape.Introspect/describe agent path)]
+     (print-shape d 0)
+     d)))
+
+(defn subscribe
+  "Subscribe to agent events. Messages arrive as {:mixtape event} in your mailbox.
+
+   (subscribe :counter)    events for one agent
+   (subscribe :all)        all events system-wide
+   (unsubscribe :counter)  stop"
+  [topic]
+  (Elixir.Mixtape.PubSub/subscribe topic)
+  (println (str "subscribed to " topic " — events arrive as {:mixtape ...}"))
+  (println "  use (unsubscribe topic) to stop, (inbox) to check messages"))
+
+(defn unsubscribe
+  "Unsubscribe from agent events.
+
+   (unsubscribe :counter)"
+  [topic]
+  (Elixir.Mixtape.PubSub/unsubscribe topic)
+  (println (str "unsubscribed from " topic)))
+
+(defn inbox
+  "Check your process mailbox for PubSub events without consuming them.
+
+   (inbox)       show all pending
+   (inbox 5)     show last 5"
+  ([] (inbox 20))
+  ([n]
+   (let [msgs (erlang/process_info (erlang/self) :messages)
+         all-msgs (erlang/element 2 msgs)
+         mixtape-msgs (filter #(and (tuple? %) (= (erlang/element 1 %) :mixtape)) all-msgs)
+         recent (take-last n mixtape-msgs)]
+     (if (empty? recent)
+       (println "  (no events in mailbox)")
+       (doseq [m recent]
+         (let [e (erlang/element 2 m)]
+           (println (str "  " (format-event e))))))
+     (count mixtape-msgs))))
+
 (defn save
   "Save all agents to a file. Serializes state, source, version, crashes, knowledge.
 
@@ -443,6 +541,14 @@ Mixtape REPL — available verbs:
   (journey [:a :b] msg)         Pipeline trace with timing
   (diff :name)                  Diff last two handler versions
   (who :msg-key)                Find agents handling a message key
+
+  (catalog)                     Rich agent listing (version, msgs, memory, previews)
+  (describe :name)              Typed state shape tree (for GUI tree-views)
+  (describe :name [:path])      Drill into nested state path
+  (subscribe :name)             Reactive event subscription (PubSub)
+  (subscribe :all)              Subscribe to all agent events
+  (unsubscribe :name)           Stop receiving events
+  (inbox)                       Check mailbox for PubSub events
 
   (timeline)                    System-wide event log (with layer tags)
   (timeline :name)              Events for one agent
