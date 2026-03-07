@@ -258,6 +258,21 @@
           (contains? (:msg_keys_seen (:schema k)) msg-key)))
       entries)))
 
+;; --- Snapshot: full system image ---
+
+(defn snapshot
+  "Capture serializable snapshots of all registered agents.
+   Returns a map of {name => snapshot-map}."
+  []
+  (let [entries (mixtape.registry/list-all)]
+    (reduce
+      (fn [acc [agent-name pid]]
+        (if (erlang/is_process_alive pid)
+          (assoc acc agent-name (mixtape.agent/get-snapshot pid))
+          acc))
+      {}
+      entries)))
+
 ;; --- Prompt: context-as-prompt for LLM self-improvement ---
 
 (defn- sample-messages

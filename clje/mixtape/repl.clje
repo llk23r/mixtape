@@ -310,6 +310,43 @@
           (println (str "  " name " → " pid (if alive "" " (DEAD)"))))))
     (count entries)))
 
+(defn save
+  "Save all agents to a file. Serializes state, source, version, crashes, knowledge.
+
+   (save)                   saves to 'mixtape.image'
+   (save \"myfile.image\")    saves to custom path"
+  ([] (save "mixtape.image"))
+  ([path]
+   (let [snap (mixtape.observe/snapshot)
+         data (erlang/term_to_binary snap)]
+     (file/write_file path data)
+     (println (str "saved " (count snap) " agents to " path))
+     snap)))
+
+(defn restore
+  "Restore agents from an image file. Recompiles handlers from source.
+
+   (restore)                   loads from 'mixtape.image'
+   (restore \"myfile.image\")    loads from custom path"
+  ([] (restore "mixtape.image"))
+  ([path]
+   (let [result (file/read_file path)]
+     (if (= (erlang/element 1 result) :ok)
+       (let [snap (erlang/binary_to_term (erlang/element 2 result))
+             restored (reduce-kv
+                        (fn [acc agent-name agent-snap]
+                          (let [pid (mixtape.agent/spawn-from-snapshot agent-snap)]
+                            (mixtape.registry/register agent-name pid)
+                            (mixtape.timeline/record-spawn! agent-name pid)
+                            (conj acc agent-name)))
+                        []
+                        snap)]
+         (println (str "restored " (count restored) " agents from " path))
+         restored)
+       (do
+         (println (str "error reading " path ": " (erlang/element 2 result)))
+         [])))))
+
 (defn help
   "Show available REPL verbs.
 
@@ -338,6 +375,11 @@ Mixtape REPL — available verbs:
   (check :name code)            Test candidate against history
   (prompt :name)                Generate LLM improvement prompt
   (fix :name llm-fn)            Auto-fix crashed agent via LLM
+
+  (save)                        Save all agents to file
+  (save \"path\")                 Save to custom path
+  (restore)                     Restore agents from file
+  (restore \"path\")              Restore from custom path
   (agents)                      List all registered agents
   (help)                        This message
 

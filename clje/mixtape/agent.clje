@@ -166,6 +166,18 @@
      (erlang/send caller #erl[:agent_reply (:msg_history (:knowledge internal))])
      (agent-loop internal))
 
+   ;; Snapshot — reply with full serializable internal state
+   #erl[:get_snapshot caller]
+   (do
+     (erlang/send caller
+       #erl[:agent_reply
+            {:state (:state internal)
+             :source (:source internal)
+             :version (:version internal)
+             :crashes (:crashes internal)
+             :knowledge (:knowledge internal)}])
+     (agent-loop internal))
+
    ;; Get knowledge — reply with self-knowledge
    #erl[:get_knowledge caller]
    (let [k (:knowledge internal)]
@@ -300,3 +312,24 @@
   "Get map of {version => source-string} for all handler versions."
   [pid]
   (:source_history (get-knowledge pid)))
+
+(defn get-snapshot
+  "Get full serializable snapshot of agent internal state."
+  [pid]
+  (erlang/send pid #erl[:get_snapshot (erlang/self)])
+  (receive* #erl[:agent_reply snap] snap))
+
+(defn spawn-from-snapshot
+  "Restore an agent from a snapshot map. Recompiles handler from source."
+  [snap]
+  (let [source (:source snap)
+        form (clj_reader/read source)
+        handler-fn (erlang/element 1 (clj_compiler/eval form))]
+    (erlang/spawn
+      (fn* [] (agent-loop {:handler handler-fn
+                            :last-good handler-fn
+                            :state (:state snap)
+                            :source source
+                            :version (:version snap)
+                            :crashes (:crashes snap)
+                            :knowledge (:knowledge snap)})))))
