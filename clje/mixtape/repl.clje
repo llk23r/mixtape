@@ -20,13 +20,12 @@
      (println (str "spawned " (or (:name opts) pid)))
      pid)))
 
-(defn tell
+(defn send!
   "Synchronous send to agent by name or pid. Returns result.
 
-   (tell :counter {:inc 5})"
+   (send! :counter {:inc 5})"
   [agent msg]
   (mixtape.agent/call (mixtape.registry/resolve agent) msg))
-
 
 (defn ask
   "Get current state of an agent.
@@ -164,7 +163,7 @@ Mixtape REPL — available verbs:
 
   (spawn code state)            Spawn agent, returns pid
   (spawn code state {:name :x}) Spawn named agent
-  (tell :name msg)              Synchronous send
+  (send! :name msg)             Synchronous send
   (ask :name)                   Get current state
   (become :name code)           Hot-swap handler
   (inspect :name)               Full agent description
