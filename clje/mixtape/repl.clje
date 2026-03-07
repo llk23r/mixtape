@@ -844,6 +844,162 @@
                        "  eg=" (pr-str (:example_msg p))))))
      ps)))
 
+;; --- Instruments verbs ---
+
+(defn probe
+  "Track agent resource metrics over time (memory, reductions, heap, GC).
+
+   (probe :counter)               start sampling (1s interval)
+   (probe :counter 200)           custom interval in ms
+   (probe)                        list tracked agents"
+  ([] (let [agents (Elixir.Mixtape.Instruments.Probe/tracked)]
+        (if (empty? agents)
+          (println "  (no agents tracked — use (probe :name) to start)")
+          (doseq [a agents]
+            (let [latest (Elixir.Mixtape.Instruments.Probe/latest a)]
+              (if latest
+                (println (str "  " a ": mem=" (:memory latest)
+                              " red=" (:reductions latest)
+                              " heap=" (:heap_size latest)
+                              " queue=" (:message_queue_len latest)
+                              " gc=" (:minor_gcs latest)))
+                (println (str "  " a ": (no samples yet)"))))))
+        agents))
+  ([agent] (probe agent 1000))
+  ([agent interval-ms]
+   (Elixir.Mixtape.Instruments.Probe/track agent #erl[#erl[:interval_ms interval-ms]])
+   (println (str "  tracking " agent " every " interval-ms "ms"))))
+
+(defn unprobe
+  "Stop tracking an agent.
+
+   (unprobe :counter)"
+  [agent]
+  (Elixir.Mixtape.Instruments.Probe/untrack agent)
+  (println (str "  stopped tracking " agent)))
+
+(defn samples
+  "Get time-series samples for a tracked agent.
+
+   (samples :counter)             all samples
+   (samples :counter 5000)        last 5 seconds"
+  ([agent]
+   (let [s (Elixir.Mixtape.Instruments.Probe/series agent)]
+     (println (str "  " (count s) " samples"))
+     (when (seq s)
+       (let [first (first s) last (clojure.core/last s)]
+         (println (str "  first: mem=" (:memory first) " red=" (:reductions first)))
+         (println (str "  last:  mem=" (:memory last) " red=" (:reductions last)))
+         (println (str "  span:  " (quot (- (:t last) (:t first)) 1000) "ms"))))
+     s))
+  ([agent last-ms]
+   (let [s (Elixir.Mixtape.Instruments.Probe/series agent #erl[#erl[:last last-ms]])]
+     (println (str "  " (count s) " samples (last " last-ms "ms)"))
+     s)))
+
+(defn snap
+  "Take an instant resource snapshot (no tracking needed).
+
+   (snap :counter)"
+  [agent]
+  (let [s (Elixir.Mixtape.Instruments.Probe/snapshot agent)]
+    (if s
+      (do
+        (println (str "  memory:    " (:memory s) " bytes"))
+        (println (str "  reductions:" (:reductions s)))
+        (println (str "  heap:      " (:heap_size s) " words"))
+        (println (str "  stack:     " (:stack_size s) " words"))
+        (println (str "  queue:     " (:message_queue_len s)))
+        (println (str "  gc:        " (:minor_gcs s) " minor collections"))
+        (println (str "  status:    " (:status s))))
+      (println "  (agent not found or dead)"))
+    s))
+
+(defn monitor!
+  "Start system-level BEAM monitoring (long GC, scheduling delays, large heap).
+
+   (monitor!)                     defaults (gc>200ms, sched>500ms, heap>40MB)
+   (monitor! 50 100 10000000)     custom thresholds"
+  ([]
+   (Elixir.Mixtape.Instruments.Monitor/start_monitoring)
+   (println "  monitoring started (defaults)"))
+  ([gc-ms sched-ms heap-bytes]
+   (Elixir.Mixtape.Instruments.Monitor/start_monitoring
+     #erl[#erl[:long_gc_ms gc-ms] #erl[:long_schedule_ms sched-ms] #erl[:large_heap_bytes heap-bytes]])
+   (println (str "  monitoring started — gc>" gc-ms "ms sched>" sched-ms "ms heap>" heap-bytes "B"))))
+
+(defn unmonitor!
+  "Stop system monitoring.
+
+   (unmonitor!)"
+  []
+  (Elixir.Mixtape.Instruments.Monitor/stop_monitoring)
+  (println "  monitoring stopped"))
+
+(defn alerts
+  "Show recent system alerts.
+
+   (alerts)       last 100
+   (alerts 10)    last 10"
+  ([] (alerts 100))
+  ([n]
+   (let [as (Elixir.Mixtape.Instruments.Monitor/alerts n)]
+     (if (empty? as)
+       (println "  (no alerts)")
+       (doseq [a as]
+         (println (str "  " (name (:alert a))
+                       (when (:agent a) (str " — " (:agent a)))
+                       (when (:duration_ms a) (str " " (:duration_ms a) "ms"))
+                       (when (:heap_size a) (str " heap=" (:heap_size a)))))))
+     as)))
+
+(defn rec
+  "Start a recording session — captures all PubSub events.
+
+   (rec)                          record everything
+   (rec \"my-test\")               with label
+   (rec \"my-test\" [:counter])    only specific agents"
+  ([] (rec "session" nil))
+  ([label] (rec label nil))
+  ([label agents]
+   (let [opts (cond-> #erl[#erl[:label label]]
+                agents (conj #erl[:agents agents]))
+         result (Elixir.Mixtape.Instruments.Session/record opts)
+         id (erlang/element 2 result)]
+     (println (str "  recording session " id " — " label))
+     id)))
+
+(defn stop-rec
+  "Stop a recording session and show stats.
+
+   (stop-rec session-id)"
+  [id]
+  (let [session (Elixir.Mixtape.Instruments.Session/stop id)
+        stats (Elixir.Mixtape.Instruments.Session/stats session)]
+    (println (str "\n=== session " id " — " (:label session) " ==="))
+    (println (str "  events: " (:total_events stats)))
+    (println (str "  msgs: " (:msgs stats) "  crashes: " (:crashes stats)
+                  "  becomes: " (:becomes stats) "  probes: " (:probes stats)
+                  "  alerts: " (:alerts stats)))
+    (println (str "  agents: " (pr-str (:agents stats))))
+    (when (:duration_us stats)
+      (println (str "  duration: " (quot (:duration_us stats) 1000) "ms")))
+    session))
+
+(defn sessions
+  "List all recording sessions.
+
+   (sessions)"
+  []
+  (let [ss (Elixir.Mixtape.Instruments.Session/list)]
+    (if (empty? ss)
+      (println "  (no sessions)")
+      (doseq [s ss]
+        (println (str "  #" (:id s) " " (:label s)
+                      " — " (:event_count s) " events"
+                      (if (:recording s) " [RECORDING]" "")))))
+    ss))
+
 (defn save
   "Save all agents to a file. Serializes state, source, version, crashes, knowledge.
 
@@ -942,6 +1098,22 @@ Mixtape REPL — available verbs:
   (evolution :name)               Path distribution across versions
   (hot-path :name)                Most executed path
   (cold-paths :name)              Rarely hit paths (edge cases)
+
+  INSTRUMENTS
+  (probe :name)                   Start resource sampling (mem, heap, GC)
+  (probe :name 200)               Custom interval in ms
+  (probe)                         Show all tracked agents + latest
+  (unprobe :name)                 Stop sampling
+  (samples :name)                 Time-series data
+  (samples :name 5000)            Last N ms only
+  (snap :name)                    Instant resource snapshot
+  (monitor!)                      Start BEAM system monitor (GC, sched)
+  (unmonitor!)                    Stop system monitor
+  (alerts)                        Recent system alerts
+  (rec)                           Start recording session
+  (rec \"label\" [:agents])         Record specific agents
+  (stop-rec id)                   Stop + show session stats
+  (sessions)                      List all sessions
 
   LLM API
   (context :name)               Full structured context for LLM (one map)

@@ -9,7 +9,10 @@ defmodule Mixtape.Application do
 
     children = [
       Mixtape.PubSub,
-      Mixtape.AgentSupervisor
+      Mixtape.AgentSupervisor,
+      Mixtape.Instruments.Probe,
+      Mixtape.Instruments.Monitor,
+      Mixtape.Instruments.Session
     ]
 
     opts = [strategy: :one_for_one, name: Mixtape.Supervisor]
