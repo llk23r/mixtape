@@ -31,3 +31,11 @@
           (when (= (erlang/element 2 entry) pid)
             (erlang/element 1 entry)))
         (ets/tab2list table-name)))
+
+(defn list-all
+  "Returns a vector of [name pid] pairs for all registered agents."
+  []
+  (ensure-table)
+  (mapv (fn [entry]
+          [(erlang/element 1 entry) (erlang/element 2 entry)])
+        (ets/tab2list table-name)))

@@ -1,0 +1,168 @@
+(ns mixtape.repl)
+
+;; DX conveniences for the Mixtape REPL.
+;; These are top-level verbs designed for interactive use.
+
+(defn spawn
+  "Spawn an agent from handler code string and initial state.
+   Options: :name to register by atom.
+   Returns pid.
+
+   (spawn \"(fn [msg state] (update state :count + (:inc msg)))\" {:count 0} {:name :counter})"
+  ([handler-code initial-state]
+   (spawn handler-code initial-state {}))
+  ([handler-code initial-state opts]
+   (let [form (clj_reader/read handler-code)
+         handler-fn (erlang/element 1 (clj_compiler/eval form))
+         pid (mixtape.agent/spawn-agent handler-fn initial-state handler-code)]
+     (when-let [name (:name opts)]
+       (mixtape.registry/register name pid))
+     (println (str "spawned " (or (:name opts) pid)))
+     pid)))
+
+(defn tell
+  "Synchronous send to agent by name or pid. Returns result.
+
+   (tell :counter {:inc 5})"
+  [agent msg]
+  (mixtape.agent/call (mixtape.registry/resolve agent) msg))
+
+(defn ask
+  "Get current state of an agent.
+
+   (ask :counter)"
+  [agent]
+  (mixtape.agent/ask (mixtape.registry/resolve agent)))
+
+(defn become
+  "Install new handler from code string.
+
+   (become :counter \"(fn [msg state] (update state :count + (* 2 (:inc msg))))\")"
+  [agent handler-code]
+  (mixtape.agent/swap-from-string
+    (mixtape.registry/resolve agent) handler-code)
+  (println (str "handler updated for " agent)))
+
+(defn inspect
+  "Full self-description of an agent: identity, state, schema, crashes, stats.
+
+   (inspect :counter)"
+  [agent]
+  (let [ctx (mixtape.observe/context agent)]
+    (println (str "\n=== " (:name (:identity ctx)) " ==="))
+    (println (str "  pid: " (:pid (:identity ctx))
+                  "  alive: " (:alive (:identity ctx))
+                  "  age: " (:age_ms (:identity ctx)) "ms"))
+    (println (str "  handler v" (:version (:handler ctx))))
+    (println (str "  state: " (pr-str (:current (:state ctx)))))
+    (println (str "  schema: msg=" (pr-str (:msg_keys (:schema ctx)))
+                  " state=" (pr-str (:state_keys (:schema ctx)))))
+    (println (str "  stats: " (:msgs_processed (:stats ctx)) " msgs, "
+                  (:crashes (:stats ctx)) " crashes, "
+                  (:avg_duration_us (:stats ctx)) " µs avg"))
+    (when (seq (:crashes ctx))
+      (println (str "  crashes:"))
+      (doseq [c (:crashes ctx)]
+        (println (str "    v" (:handler_version c) ": " (:error c)))))
+    (when (seq (:handlers ctx))
+      (println (str "  handlers:"))
+      (doseq [h (:handlers ctx)]
+        (println (str "    v" (:version h) ": " (:msgs_processed h) " msgs"
+                      (if (:active h) " (active)"
+                        (str " (" (name (:removed_reason h)) ")"))))))
+    ctx))
+
+(defn metal
+  "BEAM-level metrics for an agent.
+
+   (metal :counter)"
+  [agent]
+  (let [m (mixtape.observe/metal agent)]
+    (println (str "\n=== metal: " agent " ==="))
+    (println (str "  memory: " (:memory_bytes m) " bytes"))
+    (println (str "  reductions: " (:reductions m)))
+    (println (str "  queue: " (:message_queue_len m)))
+    (println (str "  heap: " (:heap_size_words m) " words"))
+    (println (str "  status: " (:status m)))
+    (when (seq (:per_handler m))
+      (println "  per-handler:")
+      (doseq [[v stats] (sort-by first (:per_handler m))]
+        (println (str "    v" v ": " (:msgs stats) " msgs, " (:avg_us stats) " µs avg"))))
+    m))
+
+(defn trace
+  "Run handler with AST instrumentation. Non-destructive.
+
+   (trace :counter {:inc 1})"
+  [agent msg]
+  (let [t (mixtape.observe/traced-send agent msg)]
+    (println (str "\n=== trace: " agent " ==="))
+    (println (str "  duration: " (:duration_us t) " µs"))
+    (println "  bindings:")
+    (doseq [b (:bindings t)]
+      (println (str "    " (erlang/element 1 b) " = " (pr-str (erlang/element 2 b)))))
+    (println (str "  state before: " (pr-str (:state_before t))))
+    (println (str "  state after:  " (pr-str (:state_after t))))
+    t))
+
+(defn check
+  "Test candidate handler against recorded message history.
+
+   (check :counter \"(fn [msg state] ...)\")"
+  [agent candidate-code]
+  (let [[status report] (mixtape.observe/check agent candidate-code)]
+    (println (str "\n=== check: " agent " ==="))
+    (println (str "  status: " status))
+    (println (str "  tested: " (:tested report) "  passed: " (:passed report) "  failed: " (:failed report)))
+    (when (seq (:failures report))
+      (println "  failures:")
+      (doseq [f (:failures report)]
+        (println (str "    " (:error f) " on " (pr-str (:msg f))))))
+    [status report]))
+
+(defn prompt
+  "Generate an LLM prompt from agent context.
+
+   (prompt :counter)
+   (prompt :counter {:task \"Handle nil :inc values\"})"
+  ([agent] (prompt agent {}))
+  ([agent opts]
+   (let [p (mixtape.observe/prompt agent opts)]
+     (println p)
+     p)))
+
+(defn agents
+  "List all registered agents with status.
+
+   (agents)"
+  []
+  (let [entries (mixtape.registry/list-all)]
+    (if (empty? entries)
+      (println "  (no agents registered)")
+      (doseq [[name pid] entries]
+        (let [alive (erlang/is_process_alive pid)]
+          (println (str "  " name " → " pid (if alive "" " (DEAD)"))))))
+    (count entries)))
+
+(defn help
+  "Show available REPL verbs.
+
+   (help)"
+  []
+  (println "
+Mixtape REPL — available verbs:
+
+  (spawn code state)            Spawn agent, returns pid
+  (spawn code state {:name :x}) Spawn named agent
+  (tell :name msg)              Synchronous send
+  (ask :name)                   Get current state
+  (become :name code)           Hot-swap handler
+  (inspect :name)               Full agent description
+  (metal :name)                 BEAM-level metrics
+  (trace :name msg)             AST-instrumented handler run
+  (check :name code)            Test candidate against history
+  (prompt :name)                Generate LLM improvement prompt
+  (agents)                      List all registered agents
+  (help)                        This message
+
+All verbs accept agent name (keyword) or pid."))
