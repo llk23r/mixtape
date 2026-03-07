@@ -373,6 +373,9 @@ defmodule Mixtape.AgentServer do
         :undefined -> :ok
         tl_pid -> send(tl_pid, {:record, event, self()})
       end
+
+      # Broadcast to PubSub subscribers (GUI, LiveView, etc.)
+      Mixtape.PubSub.broadcast(event)
     rescue
       _ -> :ok
     end
