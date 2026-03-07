@@ -1,0 +1,212 @@
+(ns mixtape.observe)
+
+;; Clojerl surface for Mixtape observability.
+;; Orchestrates the primitives from mixtape.agent and mixtape.trace
+;; into high-level observation verbs.
+;;
+;; Note: calls to mixtape.registry and mixtape.trace use #erl prefix
+;; because they compile after this file (alphabetical order).
+;; The functions resolve at runtime on the BEAM.
+
+;; --- Internal helpers ---
+
+(defn- now-us []
+  (erlang/convert_time_unit (erlang/monotonic_time) :native :microsecond))
+
+(defn- proc-info
+  "Get a single process_info value by key."
+  [pid key]
+  (erlang/element 2 (erlang/process_info pid key)))
+
+;; --- Knowledge (reshaped) ---
+
+(defn knowledge
+  "Self-knowledge: schema, stats, crash history, handler history."
+  [agent]
+  (let [pid (#erl mixtape.registry/resolve agent)
+        raw-k (mixtape.agent/get-knowledge pid)
+        crashes (mixtape.agent/get-crashes pid)
+        handler-msgs (or (:handler_msgs raw-k) {})
+        version (or (:version raw-k) 1)
+        crashed-versions (into #{} (map (fn [c] (:handler_version c)) crashes))
+        handlers (mapv
+                   (fn [[v cnt]]
+                     (cond
+                       (= v version)
+                       {:version v :msgs_processed cnt :active true}
+                       (contains? crashed-versions v)
+                       {:version v :msgs_processed cnt :removed_reason :crashed}
+                       :else
+                       {:version v :msgs_processed cnt :removed_reason :superseded}))
+                   (sort-by first handler-msgs))]
+    {:schema {:msg_keys_seen (into #{} (:msg_keys_seen raw-k))
+              :state_keys (into #{} (:state_keys raw-k))}
+     :stats {:msgs_processed (or (:msgs_processed raw-k) 0)
+             :crashes (or (:crash_count raw-k) 0)
+             :avg_duration_us (or (:avg_duration_us raw-k) 0)}
+     :crashes crashes
+     :handlers handlers}))
+
+;; --- Context: full self-description ---
+
+(defn context
+  "Everything about an agent: identity, state, schema, crashes, stats, handlers."
+  [agent]
+  (let [pid (#erl mixtape.registry/resolve agent)
+        state (mixtape.agent/ask pid)
+        raw-k (mixtape.agent/get-knowledge pid)
+        crashes (mixtape.agent/get-crashes pid)
+        now (now-us)
+        created-at (or (:created_at raw-k) now)
+        age-ms (quot (- now created-at) 1000)
+        name (#erl mixtape.registry/name-for pid)
+        ;; Handler history
+        handler-msgs (or (:handler_msgs raw-k) {})
+        version (or (:version raw-k) 1)
+        crashed-versions (into #{} (map (fn [c] (:handler_version c)) crashes))
+        handlers (mapv
+                   (fn [[v cnt]]
+                     (cond
+                       (= v version)
+                       {:version v :msgs_processed cnt :active true}
+                       (contains? crashed-versions v)
+                       {:version v :msgs_processed cnt :removed_reason :crashed}
+                       :else
+                       {:version v :msgs_processed cnt :removed_reason :superseded}))
+                   (sort-by first handler-msgs))]
+    {:identity {:name name
+                :pid pid
+                :alive (erlang/is_process_alive pid)
+                :age_ms age-ms}
+     :state {:current state
+             :size_bytes (erlang/external_size state)
+             :key_count (if (map? state) (count state) 0)}
+     :handler {:version version}
+     :schema {:msg_keys (vec (:msg_keys_seen raw-k))
+              :state_keys (vec (:state_keys raw-k))}
+     :crashes crashes
+     :stats {:msgs_processed (or (:msgs_processed raw-k) 0)
+             :crashes (or (:crash_count raw-k) 0)
+             :avg_duration_us (or (:avg_duration_us raw-k) 0)}
+     :handlers handlers}))
+
+;; --- Metal: BEAM process metrics ---
+
+(defn metal
+  "BEAM-level metrics: memory, reductions, GC, queue depth, per-handler cost."
+  [agent]
+  (let [pid (#erl mixtape.registry/resolve agent)
+        raw-k (mixtape.agent/get-knowledge pid)
+        handler-msgs (or (:handler_msgs raw-k) {})
+        handler-dur (or (:handler_duration_us raw-k) {})
+        gc-info (proc-info pid :garbage_collection)
+        per-handler (reduce-kv
+                      (fn [acc v msgs]
+                        (let [total-us (get handler-dur v 0)
+                              avg-us (if (> msgs 0) (/ total-us msgs) 0)]
+                          (assoc acc v {:msgs msgs :avg_us avg-us})))
+                      {}
+                      handler-msgs)]
+    {:memory_bytes (proc-info pid :memory)
+     :reductions (proc-info pid :reductions)
+     :message_queue_len (proc-info pid :message_queue_len)
+     :heap_size_words (proc-info pid :heap_size)
+     :stack_size_words (proc-info pid :stack_size)
+     :garbage_collections (proplists/get_value :minor_gcs gc-info 0)
+     :status (proc-info pid :status)
+     :per_handler per-handler}))
+
+;; --- Traced send ---
+
+(defn traced-send
+  "Run handler with AST instrumentation. Non-destructive — agent state unchanged."
+  [agent msg]
+  (let [pid (#erl mixtape.registry/resolve agent)
+        state-before (mixtape.agent/ask pid)
+        source (mixtape.agent/get-source pid)]
+    (when (nil? source)
+      (throw "Cannot trace agent — no handler source stored."))
+    (let [traced-fn (#erl mixtape.trace/instrument-source source)
+          _ (#erl mixtape.trace/start-trace!)
+          t0 (now-us)
+          state-after (traced-fn msg state-before)
+          duration (- (now-us) t0)
+          bindings (#erl mixtape.trace/get-trace!)]
+      {:bindings bindings
+       :duration_us duration
+       :state_before state-before
+       :state_after state-after})))
+
+;; --- Journey: multi-agent pipeline trace ---
+
+(defn journey
+  "Fire message through agent pipeline. Returns steps with timing, metal, optional trace."
+  [pipeline msg & [opts]]
+  (let [trace-set (into #{} (:trace opts))
+        result
+          (reduce
+            (fn [[steps current-msg] agent-name]
+              (let [pid (#erl mixtape.registry/resolve agent-name)
+                    pre-red (proc-info pid :reductions)
+                    t0 (now-us)
+                    [trace-data out-state]
+                      (if (contains? trace-set agent-name)
+                        (let [trace (traced-send agent-name current-msg)
+                              _ (mixtape.agent/call pid current-msg)]
+                          [{:bindings (:bindings trace)} (:state_after trace)])
+                        (let [result (mixtape.agent/call pid current-msg)]
+                          [nil (erlang/element 2 result)]))
+                    duration (- (now-us) t0)
+                    post-red (proc-info pid :reductions)
+                    post-mem (proc-info pid :memory)
+                    step {:agent agent-name
+                          :in current-msg
+                          :out out-state
+                          :duration_us duration
+                          :metal {:reductions_delta (- post-red pre-red)
+                                  :memory post-mem}}
+                    step (if trace-data (assoc step :trace trace-data) step)]
+                [(conj steps step) out-state]))
+            [[] msg]
+            pipeline)
+        steps (first result)
+        total (reduce + 0 (map :duration_us steps))
+        bottleneck (apply max-key :duration_us steps)
+        pct (if (> total 0) (quot (* (:duration_us bottleneck) 100) total) 0)]
+    {:journey steps
+     :total_us total
+     :bottleneck [(:agent bottleneck) (str pct "% of total time")]
+     :agents_touched (count steps)}))
+
+;; --- Check: pre-install replay ---
+
+(defn check
+  "Test candidate handler against recorded message history. Non-destructive."
+  [agent candidate-code]
+  (let [pid (#erl mixtape.registry/resolve agent)
+        history (mixtape.agent/get-msg-history pid)
+        form (clj_reader/read candidate-code)
+        candidate-fn (erlang/element 1 (clj_compiler/eval form))
+        result
+          (reduce
+            (fn [[state acc] msg]
+              (try
+                (let [new-state (candidate-fn msg state)]
+                  [new-state (conj acc :ok)])
+                (catch :error e
+                  [state (conj acc [:failed {:msg msg :error (str e)}])])
+                (catch :throw e
+                  [state (conj acc [:failed {:msg msg :error (str "throw:" e)}])])
+                (catch :exit e
+                  [state (conj acc [:failed {:msg msg :error (str "exit:" e)}])])))
+            [{} []]
+            history)
+        results (second result)
+        failures (filterv (fn [r] (and (vector? r) (= (first r) :failed))) results)
+        failure-infos (mapv second failures)
+        passed (count (filter (fn [r] (= r :ok)) results))
+        failed (count failures)
+        report {:tested (count results) :passed passed :failed failed :failures failure-infos}]
+    (if (= failed 0)
+      [:ok report]
+      [:failed report])))

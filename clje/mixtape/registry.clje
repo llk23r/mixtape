@@ -1,0 +1,33 @@
+(ns mixtape.registry
+  (:refer-clojure :exclude [resolve]))
+
+;; Clojerl surface for the named agent registry.
+;; Shares the same ETS table as Elixir's Mixtape.Registry.
+
+(def ^:private table-name :mixtape_registry)
+
+(defn- ensure-table []
+  (when (nil? (ets/whereis table-name))
+    (ets/new table-name (clj_rt/to_list [:named_table :public :set]))))
+
+(defn register [name pid]
+  (ensure-table)
+  (ets/insert table-name #erl[name pid])
+  :ok)
+
+(defn resolve [agent]
+  (if (erlang/is_pid agent)
+    agent
+    (do
+      (ensure-table)
+      (let [results (ets/lookup table-name agent)]
+        (if (> (erlang/length results) 0)
+          (erlang/element 2 (erlang/hd results))
+          (throw (str "no agent registered as " agent)))))))
+
+(defn name-for [pid]
+  (ensure-table)
+  (some (fn [entry]
+          (when (= (erlang/element 2 entry) pid)
+            (erlang/element 1 entry)))
+        (ets/tab2list table-name)))
