@@ -6,6 +6,9 @@
 ;; The LLM is provided as a function: (llm-fn prompt-string) → code-string
 ;; This keeps Mixtape transport-agnostic — the caller decides how to reach the LLM.
 
+(defn- gs-call [agent msg]
+  (gen_server/call (mixtape.registry/resolve agent) msg))
+
 (defn- try-fix
   "Generate a candidate handler from the LLM, validate it, return result."
   [agent llm-fn prompt-opts attempt]
@@ -36,8 +39,7 @@
    (fix :my-agent my-llm-fn {:max-attempts 5 :task \"Handle nil values\"})"
   ([agent llm-fn] (fix agent llm-fn {}))
   ([agent llm-fn opts]
-   (let [pid (mixtape.registry/resolve agent)
-         crashes (mixtape.agent/get-crashes pid)
+   (let [crashes (gs-call agent :get_crashes)
          max-attempts (or (:max-attempts opts) 3)
          install? (if (contains? opts :install) (:install opts) true)
          latest-crash (first crashes)]
@@ -70,7 +72,10 @@
          (if (= (:status last-result) :ok)
            (do
              (when install?
-               (mixtape.agent/swap-from-string pid (:code last-result)))
+               (let [handler-fn (erlang/element 1
+                                  (clj_compiler/eval
+                                    (clj_reader/read (:code last-result))))]
+                 (gs-call agent #erl[:become handler-fn (:code last-result)])))
              {:status :fixed :agent agent :attempts results :installed install?})
            {:status :exhausted :agent agent :attempts results}))))))
 
@@ -81,8 +86,7 @@
    (evolve :my-agent my-llm-fn)"
   ([agent llm-fn] (evolve agent llm-fn {}))
   ([agent llm-fn opts]
-   (let [pid (mixtape.registry/resolve agent)
-         crashes (mixtape.agent/get-crashes pid)
+   (let [crashes (gs-call agent :get_crashes)
          k (mixtape.observe/knowledge agent)]
 
      (println (str "\n=== evolve: " agent " ==="))

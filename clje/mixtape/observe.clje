@@ -1,8 +1,7 @@
 (ns mixtape.observe)
 
 ;; Clojerl surface for Mixtape observability.
-;; Orchestrates the primitives from mixtape.agent and mixtape.trace
-;; into high-level observation verbs.
+;; All agent data comes through GenServer calls — no raw process messages.
 
 ;; --- Internal helpers ---
 
@@ -14,14 +13,18 @@
   [pid key]
   (erlang/element 2 (erlang/process_info pid key)))
 
+(defn- gs-call
+  "Call the GenServer for an agent."
+  [agent msg]
+  (gen_server/call (mixtape.registry/resolve agent) msg))
+
 ;; --- Knowledge (reshaped) ---
 
 (defn knowledge
   "Self-knowledge: schema, stats, crash history, handler history."
   [agent]
-  (let [pid (mixtape.registry/resolve agent)
-        raw-k (mixtape.agent/get-knowledge pid)
-        crashes (mixtape.agent/get-crashes pid)
+  (let [raw-k (gs-call agent :get_knowledge)
+        crashes (gs-call agent :get_crashes)
         handler-msgs (or (:handler_msgs raw-k) {})
         version (or (:version raw-k) 1)
         crashed-versions (into #{} (map (fn [c] (:handler_version c)) crashes))
@@ -49,13 +52,13 @@
   "Everything about an agent: identity, state, schema, crashes, stats, handlers."
   [agent]
   (let [pid (mixtape.registry/resolve agent)
-        state (mixtape.agent/ask pid)
-        raw-k (mixtape.agent/get-knowledge pid)
-        crashes (mixtape.agent/get-crashes pid)
+        state (gs-call agent :get_state)
+        raw-k (gs-call agent :get_knowledge)
+        crashes (gs-call agent :get_crashes)
         now (now-us)
         created-at (or (:created_at raw-k) now)
         age-ms (quot (- now created-at) 1000)
-        name (mixtape.registry/name-for pid)
+        agent-name (mixtape.registry/name-for pid)
         ;; Handler history
         handler-msgs (or (:handler_msgs raw-k) {})
         version (or (:version raw-k) 1)
@@ -70,7 +73,7 @@
                        :else
                        {:version v :msgs_processed cnt :removed_reason :superseded}))
                    (sort-by first handler-msgs))]
-    {:identity {:name name
+    {:identity {:name agent-name
                 :pid pid
                 :alive (erlang/is_process_alive pid)
                 :age_ms age-ms}
@@ -92,7 +95,7 @@
   "BEAM-level metrics: memory, reductions, GC, queue depth, per-handler cost."
   [agent]
   (let [pid (mixtape.registry/resolve agent)
-        raw-k (mixtape.agent/get-knowledge pid)
+        raw-k (gs-call agent :get_knowledge)
         handler-msgs (or (:handler_msgs raw-k) {})
         handler-dur (or (:handler_duration_us raw-k) {})
         gc-info (proc-info pid :garbage_collection)
@@ -118,10 +121,10 @@
   "Run handler with AST instrumentation. Non-destructive — agent state unchanged."
   [agent msg]
   (let [pid (mixtape.registry/resolve agent)
-        state-before (mixtape.agent/ask pid)
-        source (mixtape.agent/get-source pid)]
+        state-before (gs-call agent :get_state)
+        source (gs-call agent :get_source)]
     (when (or (nil? source) (= source "<compiled>"))
-      (throw "Cannot trace agent — handler installed without source. Use swap-from-string to enable tracing."))
+      (throw "Cannot trace agent — handler installed without source. Use become to enable tracing."))
     (let [traced-fn (mixtape.trace/instrument-source source)
           _ (mixtape.trace/start-trace!)
           t0 (now-us)
@@ -147,11 +150,11 @@
                     t0 (now-us)
                     [trace-data out-state]
                       (if (contains? trace-set agent-name)
-                        (let [trace (traced-send agent-name current-msg)
-                              _ (mixtape.agent/call pid current-msg)]
-                          [{:bindings (:bindings trace)} (:state_after trace)])
-                        (let [result (mixtape.agent/call pid current-msg)]
-                          [nil (erlang/element 2 result)]))
+                        (let [trace-result (traced-send agent-name current-msg)
+                              _ (gs-call agent-name #erl[:msg current-msg])]
+                          [{:bindings (:bindings trace-result)} (:state_after trace-result)])
+                        (let [call-result (gs-call agent-name #erl[:msg current-msg])]
+                          [nil (erlang/element 2 call-result)]))
                     duration (- (now-us) t0)
                     post-red (proc-info pid :reductions)
                     post-mem (proc-info pid :memory)
@@ -179,8 +182,7 @@
 (defn check
   "Test candidate handler against recorded message history. Non-destructive."
   [agent candidate-code]
-  (let [pid (mixtape.registry/resolve agent)
-        history (mixtape.agent/get-msg-history pid)
+  (let [history (gs-call agent :get_msg_history)
         form (clj_reader/read candidate-code)
         candidate-fn (erlang/element 1 (clj_compiler/eval form))
         result
@@ -222,15 +224,13 @@
 (defn handler-diff
   "Compare source of two handler versions. Returns diff map."
   ([agent]
-   (let [pid (mixtape.registry/resolve agent)
-         k (mixtape.agent/get-knowledge pid)
+   (let [k (gs-call agent :get_knowledge)
          v (:version k)]
      (if (< v 2)
        {:error "Only one handler version — nothing to diff"}
        (handler-diff agent (- v 1) v))))
   ([agent v1 v2]
-   (let [pid (mixtape.registry/resolve agent)
-         history (:source_history (mixtape.agent/get-knowledge pid))
+   (let [history (:source_history (gs-call agent :get_knowledge))
          src1 (get history v1)
          src2 (get history v2)]
      (cond
@@ -268,7 +268,7 @@
     (reduce
       (fn [acc [agent-name pid]]
         (if (erlang/is_process_alive pid)
-          (assoc acc agent-name (mixtape.agent/get-snapshot pid))
+          (assoc acc agent-name (gs-call agent-name :get_snapshot))
           acc))
       {}
       entries)))
@@ -300,8 +300,8 @@
   ([agent opts]
   (let [pid (mixtape.registry/resolve agent)
         ctx (context agent)
-        source (mixtape.agent/get-source pid)
-        history (mixtape.agent/get-msg-history pid)
+        source (gs-call agent :get_source)
+        history (gs-call agent :get_msg_history)
         task (or (:task opts) "Write an improved handler that handles all message types correctly.")
         n-samples (or (:samples opts) 10)
         samples (sample-messages history n-samples)

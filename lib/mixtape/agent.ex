@@ -2,75 +2,56 @@ defmodule Mixtape.Agent do
   @moduledoc """
   Elixir-native API for Mixtape agents.
 
-  Agents are BEAM processes that hold state and a swappable behavior function.
-  They catch their own crashes, recover in-process, and report full error context.
+  Thin wrapper over AgentServer (GenServer). All operations go through OTP.
   """
 
   @doc """
-  Spawn an agent from a handler code string and initial state.
+  Spawn a supervised agent from a handler code string and initial state.
   Options: `name:` to register the agent by atom name.
   Returns {:ok, pid}.
   """
   def spawn(handler_code, initial_state, opts \\ []) when is_binary(handler_code) do
     handler_fn = Mixtape.eval(handler_code)
-    pid = Mixtape.call("mixtape.agent", "spawn-agent", [handler_fn, initial_state, handler_code])
-
-    if name = opts[:name] do
-      Mixtape.Registry.register(name, pid)
-    end
-
-    {:ok, pid}
+    Mixtape.AgentServer.spawn_agent(handler_fn, initial_state, [source: handler_code] ++ opts)
   end
 
   @doc """
   Synchronous send — returns {:ok, new_state} or {:crashed, crash_record}.
-  The agent catches crashes and recovers. It does NOT die.
   """
   def send(agent, msg) do
-    Mixtape.call("mixtape.agent", "call", [resolve(agent), msg])
-  end
-
-  @doc """
-  Fire-and-forget send. Agent recovers silently on crash.
-  """
-  def send_async(agent, msg) do
-    Mixtape.call("mixtape.agent", "send-msg", [resolve(agent), msg])
+    Mixtape.AgentServer.send_msg(agent, msg)
   end
 
   @doc """
   Get current state.
   """
   def ask(agent) do
-    Mixtape.call("mixtape.agent", "ask", [resolve(agent)])
+    Mixtape.AgentServer.ask(agent)
   end
 
   @doc """
   Swap handler from a code string. State preserved.
   """
   def become(agent, handler_code) when is_binary(handler_code) do
-    Mixtape.call("mixtape.agent", "swap-from-string", [resolve(agent), handler_code])
+    Mixtape.AgentServer.become_from_string(agent, handler_code)
   end
 
   @doc """
   Get crash history (most recent first).
   """
   def crashes(agent) do
-    raw = Mixtape.call("mixtape.agent", "get-crashes", [resolve(agent)])
-    Mixtape.Bridge.to_elixir(raw)
+    Mixtape.AgentServer.get_crashes(agent)
   end
 
   @doc """
   Get self-knowledge — schema, stats, handler history.
   """
   def knowledge(agent) do
-    pid = resolve(agent)
-    raw = Mixtape.call("mixtape.agent", "get-knowledge", [pid])
-    k = Mixtape.Bridge.to_elixir(raw)
+    raw_k = Mixtape.AgentServer.get_knowledge(agent)
+    crashes = Mixtape.AgentServer.get_crashes(agent)
 
-    # Reshape into structured self-knowledge
-    handler_msgs = k[:handler_msgs] || %{}
-    version = k[:version] || 1
-    crashes = Mixtape.Agent.crashes(pid)
+    handler_msgs = raw_k[:handler_msgs] || %{}
+    version = raw_k[:version] || 1
     crashed_versions = crashes |> Enum.map(& &1[:handler_version]) |> MapSet.new()
 
     handlers =
@@ -89,13 +70,13 @@ defmodule Mixtape.Agent do
 
     %{
       schema: %{
-        msg_keys_seen: MapSet.new(k[:msg_keys_seen] || []),
-        state_keys: MapSet.new(k[:state_keys] || [])
+        msg_keys_seen: raw_k[:msg_keys_seen] || MapSet.new(),
+        state_keys: raw_k[:state_keys] || MapSet.new()
       },
       stats: %{
-        msgs_processed: k[:msgs_processed] || 0,
-        crashes: k[:crash_count] || 0,
-        avg_duration_us: k[:avg_duration_us] || 0
+        msgs_processed: raw_k[:msgs_processed] || 0,
+        crashes: raw_k[:crash_count] || 0,
+        avg_duration_us: raw_k[:avg_duration_us] || 0
       },
       crashes: crashes,
       handlers: handlers
@@ -103,23 +84,17 @@ defmodule Mixtape.Agent do
   end
 
   @doc """
-  Full self-description — everything an LLM needs to generate the next handler.
-  Assembles identity, state, schema, crashes, stats, and BEAM info.
+  Full self-description — everything about the agent.
   """
   def context(agent) do
     pid = resolve(agent)
     k = knowledge(pid)
     state = ask(pid)
     name = Mixtape.Registry.name_for(pid)
+    raw_k = Mixtape.AgentServer.get_knowledge(pid)
     now = :erlang.monotonic_time(:microsecond)
-
-    raw = Mixtape.call("mixtape.agent", "get-knowledge", [pid])
-    raw_k = Mixtape.Bridge.to_elixir(raw)
     created_at = raw_k[:created_at] || now
     age_ms = div(now - created_at, 1000)
-
-    state_keys = k.schema.state_keys |> MapSet.to_list()
-    msg_keys = k.schema.msg_keys_seen |> MapSet.to_list()
 
     %{
       identity: %{
@@ -133,12 +108,10 @@ defmodule Mixtape.Agent do
         size_bytes: :erlang.external_size(state),
         key_count: if(is_map(state), do: map_size(state), else: 0)
       },
-      handler: %{
-        version: raw_k[:version] || 1
-      },
+      handler: %{version: raw_k[:version] || 1},
       schema: %{
-        msg_keys: msg_keys,
-        state_keys: state_keys
+        msg_keys: MapSet.to_list(k.schema.msg_keys_seen),
+        state_keys: MapSet.to_list(k.schema.state_keys)
       },
       crashes: k.crashes,
       stats: k.stats,
@@ -147,28 +120,15 @@ defmodule Mixtape.Agent do
   end
 
   @doc """
-  BEAM process-level metrics — memory, reductions, GC, queue depth.
-  Real VM introspection, not estimates.
+  BEAM process-level metrics.
   """
   def metal(agent) do
     pid = resolve(agent)
+    raw_k = Mixtape.AgentServer.get_knowledge(pid)
 
-    info =
-      Process.info(pid, [
-        :memory,
-        :reductions,
-        :message_queue_len,
-        :heap_size,
-        :stack_size,
-        :garbage_collection,
-        :status
-      ])
-
+    info = Process.info(pid, [:memory, :reductions, :message_queue_len, :heap_size, :stack_size, :garbage_collection, :status])
     gc = Keyword.get(info, :garbage_collection, [])
 
-    # Per-handler cost breakdown from knowledge
-    raw = Mixtape.call("mixtape.agent", "get-knowledge", [pid])
-    raw_k = Mixtape.Bridge.to_elixir(raw)
     handler_msgs = raw_k[:handler_msgs] || %{}
     handler_dur = raw_k[:handler_duration_us] || %{}
 
@@ -193,23 +153,18 @@ defmodule Mixtape.Agent do
   end
 
   @doc """
-  Pre-install replay — test a candidate handler against recorded message history.
-  Non-destructive: the live agent is UNCHANGED.
-
-  Returns {:ok, %{tested: n, passed: n, failed: 0}} or
-          {:failed, %{tested: n, passed: n, failed: n, failures: [...]}}
+  Check if agent process is alive.
   """
+  def alive?(agent), do: Process.alive?(resolve(agent))
+
+  @doc "Get agent snapshot for persistence."
+  def snapshot(agent), do: Mixtape.AgentServer.get_snapshot(agent)
+
+  @doc "Test candidate handler against recorded message history."
   def check(agent, candidate_code) when is_binary(candidate_code) do
-    pid = resolve(agent)
-
-    # Get message history
-    raw_history = Mixtape.call("mixtape.agent", "get-msg-history", [pid])
-    history = Mixtape.Bridge.to_elixir(raw_history)
-
-    # Compile candidate handler
+    history = Mixtape.AgentServer.get_msg_history(agent)
     candidate_fn = Mixtape.eval(candidate_code)
 
-    # Replay messages, tracking passes and failures
     {_state, results} =
       Enum.reduce(history, {%{}, []}, fn msg, {state, acc} ->
         try do
@@ -234,17 +189,9 @@ defmodule Mixtape.Agent do
 
     passed = Enum.count(results, &(&1 == :ok))
     failed = length(failures)
-
     report = %{tested: length(results), passed: passed, failed: failed, failures: failures}
 
     if failed == 0, do: {:ok, report}, else: {:failed, report}
-  end
-
-  @doc """
-  Check if agent process is alive.
-  """
-  def alive?(agent) do
-    Process.alive?(resolve(agent))
   end
 
   defp resolve(agent), do: Mixtape.Registry.resolve(agent)

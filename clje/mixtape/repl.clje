@@ -1,13 +1,29 @@
 (ns mixtape.repl)
 
 ;; DX conveniences for the Mixtape REPL.
-;; These are top-level verbs designed for interactive use.
+;; All agent operations go through OTP GenServer (Mixtape.AgentServer).
+;; The GenServer is supervised by DynamicSupervisor.
 
 ;; Boot timeline on load
 (mixtape.timeline/start!)
 
+;; --- GenServer bridge helpers ---
+
+(defn- gs-call
+  "Call GenServer by pid or registered name."
+  [agent msg]
+  (gen_server/call (mixtape.registry/resolve agent) msg))
+
+(defn- compile-handler
+  "Compile a code string to a BEAM function."
+  [handler-code]
+  (let [form (clj_reader/read handler-code)]
+    (erlang/element 1 (clj_compiler/eval form))))
+
+;; --- Core verbs (all go through GenServer) ---
+
 (defn spawn
-  "Spawn an agent from handler code string and initial state.
+  "Spawn a supervised agent from handler code string and initial state.
    Options: :name to register by atom.
    Returns pid.
 
@@ -15,41 +31,44 @@
   ([handler-code initial-state]
    (spawn handler-code initial-state {}))
   ([handler-code initial-state opts]
-   (let [form (clj_reader/read handler-code)
-         handler-fn (erlang/element 1 (clj_compiler/eval form))
-         pid (mixtape.agent/spawn-agent handler-fn initial-state handler-code)]
-     (when-let [name (:name opts)]
-       (mixtape.registry/register name pid)
-       (mixtape.timeline/record-spawn! name pid))
-     (println (str "spawned " (or (:name opts) pid)))
-     pid)))
+   (let [handler-fn (compile-handler handler-code)
+         agent-name (:name opts)
+         result (Elixir.Mixtape.AgentServer/spawn_agent
+                  handler-fn initial-state
+                  (clj_rt/to_list
+                    (cond-> []
+                      true (conj #erl[:source handler-code])
+                      agent-name (conj #erl[:name agent-name]))))]
+     (if (= (erlang/element 1 result) :ok)
+       (let [pid (erlang/element 2 result)]
+         (println (str "spawned " (or agent-name pid) " (supervised)"))
+         pid)
+       (do
+         (println (str "error spawning: " (pr-str result)))
+         nil)))))
 
 (defn send!
-  "Synchronous send to agent by name or pid. Returns result.
+  "Synchronous send to agent. Returns result.
 
    (send! :counter {:inc 5})"
   [agent msg]
-  (let [result (mixtape.agent/call (mixtape.registry/resolve agent) msg)]
-    (mixtape.timeline/record-msg! agent (pr-str msg))
-    result))
+  (gs-call agent #erl[:msg msg]))
 
 (defn ask
   "Get current state of an agent.
 
    (ask :counter)"
   [agent]
-  (mixtape.agent/ask (mixtape.registry/resolve agent)))
+  (gs-call agent :get_state))
 
 (defn become
   "Install new handler from code string.
 
    (become :counter \"(fn [msg state] (update state :count + (* 2 (:inc msg))))\")"
   [agent handler-code]
-  (mixtape.agent/swap-from-string
-    (mixtape.registry/resolve agent) handler-code)
-  (let [k (mixtape.agent/get-knowledge (mixtape.registry/resolve agent))]
-    (mixtape.timeline/record-become! agent (:version k) handler-code))
-  (println (str "handler updated for " agent)))
+  (let [handler-fn (compile-handler handler-code)]
+    (gs-call agent #erl[:become handler-fn handler-code])
+    (println (str "handler updated for " agent))))
 
 (defn inspect
   "Full self-description of an agent, or drill into a specific facet.
@@ -267,14 +286,22 @@
     (mapv first matches)))
 
 (defn- format-event [e]
-  (let [t (:type e)]
-    (str (case t
+  (let [t (:type e)
+        layer (or (:layer e) "")]
+    (str (when (not= layer "")
+           (str "[" (name layer) "] "))
+         (case t
            :spawn  (str "SPAWN  " (:agent e) " → " (:pid e))
            :become (str "BECOME " (:agent e) " v" (:version e)
-                        " " (:source-preview e))
+                        " " (:source_preview e))
            :crash  (str "CRASH  " (:agent e) " v" (:version e)
                         " " (:error e))
-           :msg    (str "MSG    " (:agent e) " ← " (:preview e))
+           :msg    (str "MSG    " (:agent e)
+                        (when (:duration_us e)
+                          (str " " (:duration_us e) "µs"))
+                        (when (:status e)
+                          (str " " (name (:status e)))))
+           :terminate (str "STOP   " (:agent e) " " (:reason e))
            (str (name t) " " (pr-str e))))))
 
 (defn timeline
@@ -305,9 +332,9 @@
   (let [entries (mixtape.registry/list-all)]
     (if (empty? entries)
       (println "  (no agents registered)")
-      (doseq [[name pid] entries]
+      (doseq [[agent-name pid] entries]
         (let [alive (erlang/is_process_alive pid)]
-          (println (str "  " name " → " pid (if alive "" " (DEAD)"))))))
+          (println (str "  " agent-name " → " pid (if alive "" " (DEAD)"))))))
     (count entries)))
 
 (defn save
@@ -335,9 +362,13 @@
        (let [snap (erlang/binary_to_term (erlang/element 2 result))
              restored (reduce-kv
                         (fn [acc agent-name agent-snap]
-                          (let [pid (mixtape.agent/spawn-from-snapshot agent-snap)]
-                            (mixtape.registry/register agent-name pid)
-                            (mixtape.timeline/record-spawn! agent-name pid)
+                          (let [source (:source agent-snap)
+                                handler-fn (compile-handler source)
+                                gs-result (Elixir.Mixtape.AgentServer/spawn_agent
+                                            handler-fn (:state agent-snap)
+                                            (clj_rt/to_list
+                                              [#erl[:source source]
+                                               #erl[:name agent-name]]))]
                             (conj acc agent-name)))
                         []
                         snap)]
@@ -355,9 +386,9 @@
   (println "
 Mixtape REPL — available verbs:
 
-  (spawn code state)            Spawn agent, returns pid
+  (spawn code state)            Spawn supervised agent, returns pid
   (spawn code state {:name :x}) Spawn named agent
-  (send! :name msg)             Synchronous send
+  (send! :name msg)             Synchronous send (via GenServer)
   (ask :name)                   Get current state
   (become :name code)           Hot-swap handler
 
@@ -370,7 +401,7 @@ Mixtape REPL — available verbs:
   (diff :name)                  Diff last two handler versions
   (who :msg-key)                Find agents handling a message key
 
-  (timeline)                    System-wide event log
+  (timeline)                    System-wide event log (with layer tags)
   (timeline :name)              Events for one agent
   (check :name code)            Test candidate against history
   (prompt :name)                Generate LLM improvement prompt
@@ -383,4 +414,6 @@ Mixtape REPL — available verbs:
   (agents)                      List all registered agents
   (help)                        This message
 
-All verbs accept agent name (keyword) or pid."))
+All verbs accept agent name (keyword) or pid.
+Agents are supervised — if a process dies, it can be restarted.
+Handler crashes are caught in-process — the agent never dies from bad code."))
