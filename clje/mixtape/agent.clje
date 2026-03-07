@@ -1,0 +1,54 @@
+(ns mixtape.agent)
+
+;; --- Agent: a BEAM process that holds state and a behavior function ---
+;; A process loop with pattern-matched messages:
+;;   #erl[:get_state caller]  — sends state back to caller
+;;   #erl[:become new-fn]     — swaps behavior function, keeps state
+;;   anything else            — delegates to handler-fn
+
+(defn- agent-loop
+  [handler-fn state]
+  (receive*
+   #erl[:get_state caller]
+   (do
+     (erlang/send caller #erl[:agent_reply state])
+     (agent-loop handler-fn state))
+
+   #erl[:become new-fn]
+   (agent-loop new-fn state)
+
+   msg
+   (let [new-state (handler-fn msg state)]
+     (agent-loop handler-fn new-state))))
+
+(defn spawn-agent
+  "Spawn a new agent process with initial state and handler function.
+   handler-fn: (fn [msg state] -> new-state)
+   Returns the pid."
+  [handler-fn initial-state]
+  (erlang/spawn (fn* [] (agent-loop handler-fn initial-state))))
+
+(defn send-msg
+  "Send a message to an agent."
+  [pid msg]
+  (erlang/send pid msg))
+
+(defn ask
+  "Send :get_state to agent and wait for reply. Returns the state."
+  [pid]
+  (erlang/send pid #erl[:get_state (erlang/self)])
+  (receive* #erl[:agent_reply state] state))
+
+(defn become
+  "Swap the agent's behavior function. State is preserved."
+  [pid new-fn]
+  (erlang/send pid #erl[:become new-fn]))
+
+(defn swap-from-string
+  "Compile a string into a function and install it as the agent's behavior.
+   code-str should be a (fn [msg state] ...) expression."
+  [pid code-str]
+  (let [form (clj_reader/read code-str)
+        result (clj_compiler/eval form)
+        new-fn (erlang/element 1 result)]
+    (become pid new-fn)))

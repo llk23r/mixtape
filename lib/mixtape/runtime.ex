@@ -10,6 +10,9 @@ defmodule Mixtape.Runtime do
 
   require Logger
 
+  # Captured at compile time — resolves to the framework's source dir
+  @framework_root Path.join([__DIR__, "..", ".."]) |> Path.expand()
+
   @doc """
   Boot the Clojerl runtime and compile .clje files.
 
@@ -61,6 +64,11 @@ defmodule Mixtape.Runtime do
 
   # --- Private ---
 
+  defp framework_clje_path do
+    clje = Path.join(@framework_root, "clje")
+    if File.dir?(clje), do: [clje], else: []
+  end
+
   defp load_beams do
     root = clojerl_root()
     ebin = Path.join([root, "_build", "default", "lib", "clojerl", "ebin"])
@@ -92,12 +100,15 @@ defmodule Mixtape.Runtime do
   end
 
   defp compile_sources! do
-    clje_paths()
+    all_paths = framework_clje_path() ++ clje_paths()
+
+    all_paths
     |> Enum.flat_map(fn path ->
       path
       |> Path.join("**/*.clje")
       |> Path.wildcard()
     end)
+    |> Enum.uniq()
     |> Enum.each(fn path ->
       Logger.debug("Mixtape: compiling #{path}")
       apply(:clj_compiler, :file, [path])
