@@ -210,3 +210,80 @@
     (if (= failed 0)
       [:ok report]
       [:failed report])))
+
+;; --- Prompt: context-as-prompt for LLM self-improvement ---
+
+(defn- sample-messages
+  "Take up to n representative messages from history."
+  [history n]
+  (if (<= (count history) n)
+    (vec history)
+    (let [step (max 1 (/ (count history) n))]
+      (vec (take n (take-nth step history))))))
+
+(defn- format-crash
+  "Format a crash record into a readable string."
+  [c]
+  (str "  v" (:handler_version c) " crashed: " (:error c)
+       (when-let [st (:stacktrace c)]
+         (str "\n    at: " (first st)))
+       "\n    on message: " (pr-str (:msg c))))
+
+(defn prompt
+  "Format agent context as an LLM prompt for generating the next handler.
+   Options:
+     :task — string describing what the LLM should do (default: 'Write an improved handler')
+     :samples — number of message samples to include (default: 10)"
+  ([agent] (prompt agent {}))
+  ([agent opts]
+  (let [pid (#erl mixtape.registry/resolve agent)
+        ctx (context agent)
+        source (mixtape.agent/get-source pid)
+        history (mixtape.agent/get-msg-history pid)
+        task (or (:task opts) "Write an improved handler that handles all message types correctly.")
+        n-samples (or (:samples opts) 10)
+        samples (sample-messages history n-samples)
+        name-str (or (name (:name (:identity ctx))) "unnamed")
+        crashes (:crashes ctx)
+        handlers (:handlers ctx)]
+    (str
+      "You are maintaining agent :" name-str ".\n\n"
+
+      "## Current Handler (v" (:version (:handler ctx)) ")\n"
+      (if (and source (not= source "<compiled>"))
+        (str "```clojure\n" source "\n```\n")
+        "(source not available — handler was installed as compiled function)\n")
+      "\n"
+
+      "## Schema\n"
+      "Messages contain keys: " (pr-str (:msg_keys (:schema ctx))) "\n"
+      "State contains keys: " (pr-str (:state_keys (:schema ctx))) "\n\n"
+
+      "## Stats\n"
+      "Messages processed: " (:msgs_processed (:stats ctx)) "\n"
+      "Crashes: " (:crashes (:stats ctx)) "\n"
+      "Avg handler duration: " (:avg_duration_us (:stats ctx)) " µs\n\n"
+
+      (when (seq crashes)
+        (str "## Crash History\n"
+             (clojure.string/join "\n" (map format-crash crashes))
+             "\n\n"))
+
+      (when (seq handlers)
+        (str "## Handler History\n"
+             (clojure.string/join "\n"
+               (map (fn [h]
+                      (str "  v" (:version h) ": " (:msgs_processed h) " msgs"
+                           (if (:active h) " (active)"
+                             (str " (removed: " (name (:removed_reason h)) ")"))))
+                    handlers))
+             "\n\n"))
+
+      (when (seq samples)
+        (str "## Message Samples (" (count samples) " of " (count history) ")\n"
+             (clojure.string/join "\n" (map (fn [m] (str "  " (pr-str m))) samples))
+             "\n\n"))
+
+      "## Task\n"
+      task "\n"
+      "Return only the (fn [msg state] ...) form.\n"))))
