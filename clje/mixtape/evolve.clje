@@ -1,0 +1,116 @@
+(ns mixtape.evolve)
+
+;; Self-correction loop for Mixtape agents.
+;; crash → prompt → LLM generates fix → check → become
+;;
+;; The LLM is provided as a function: (llm-fn prompt-string) → code-string
+;; This keeps Mixtape transport-agnostic — the caller decides how to reach the LLM.
+
+(defn- try-fix
+  "Generate a candidate handler from the LLM, validate it, return result."
+  [agent llm-fn prompt-opts attempt]
+  (let [p (mixtape.observe/prompt agent prompt-opts)
+        candidate (llm-fn p)]
+    (if (nil? candidate)
+      {:status :no_response :attempt attempt}
+      (let [[check-status report] (mixtape.observe/check agent candidate)]
+        (if (= check-status :ok)
+          {:status :ok :code candidate :report report :attempt attempt}
+          {:status :failed :code candidate :report report :attempt attempt})))))
+
+(defn fix
+  "Attempt to fix a crashed agent by generating and validating a new handler.
+
+   llm-fn: (fn [prompt-string] code-string) — calls your LLM of choice
+   Options:
+     :max-attempts — max LLM calls (default: 3)
+     :task — override task description in the prompt
+     :install — auto-install on success (default: true)
+
+   Returns:
+     {:ok agent report}     — fixed and installed
+     {:failed attempts}     — exhausted attempts
+     {:no-crash agent}      — agent has no crashes, nothing to fix
+
+   (fix :my-agent my-llm-fn)
+   (fix :my-agent my-llm-fn {:max-attempts 5 :task \"Handle nil values\"})"
+  ([agent llm-fn] (fix agent llm-fn {}))
+  ([agent llm-fn opts]
+   (let [pid (mixtape.registry/resolve agent)
+         crashes (mixtape.agent/get-crashes pid)
+         max-attempts (or (:max-attempts opts) 3)
+         install? (if (contains? opts :install) (:install opts) true)
+         latest-crash (first crashes)]
+
+     (if (empty? crashes)
+       {:status :no-crash :agent agent}
+
+       (let [;; Build task from crash context if not provided
+             task (or (:task opts)
+                      (str "The handler crashed with: " (:error latest-crash)
+                           (when-let [st (:stacktrace latest-crash)]
+                             (str " at " (first st)))
+                           ". Fix the handler so it handles this case. "
+                           "The message that caused the crash: " (pr-str (:msg latest-crash))))
+             prompt-opts {:task task}
+
+             ;; Try up to max-attempts
+             results
+               (reduce
+                 (fn [attempts i]
+                   (let [result (try-fix agent llm-fn prompt-opts (+ i 1))]
+                     (if (= (:status result) :ok)
+                       (reduced (conj attempts result))
+                       (conj attempts result))))
+                 []
+                 (range max-attempts))
+
+             last-result (last results)]
+
+         (if (= (:status last-result) :ok)
+           (do
+             (when install?
+               (mixtape.agent/swap-from-string pid (:code last-result)))
+             {:status :fixed :agent agent :attempts results :installed install?})
+           {:status :exhausted :agent agent :attempts results}))))))
+
+(defn evolve
+  "Full evolution loop: observe → diagnose → fix → verify.
+   Prints progress to stdout for REPL use.
+
+   (evolve :my-agent my-llm-fn)"
+  ([agent llm-fn] (evolve agent llm-fn {}))
+  ([agent llm-fn opts]
+   (let [pid (mixtape.registry/resolve agent)
+         crashes (mixtape.agent/get-crashes pid)
+         k (mixtape.observe/knowledge agent)]
+
+     (println (str "\n=== evolve: " agent " ==="))
+     (println (str "  handler v" (:version (:handler (mixtape.observe/context agent)))))
+     (println (str "  " (:msgs_processed (:stats k)) " msgs, "
+                   (:crashes (:stats k)) " crashes"))
+
+     (if (empty? crashes)
+       (do
+         (println "  no crashes — nothing to fix")
+         {:status :no-crash :agent agent})
+
+       (do
+         (println (str "  latest crash: " (:error (first crashes))))
+         (println "  generating fix...")
+
+         (let [result (fix agent llm-fn opts)]
+           (if (= (:status result) :fixed)
+             (let [attempts (:attempts result)
+                   n (count attempts)]
+               (println (str "  fixed in " n " attempt" (when (> n 1) "s")))
+               (println (str "  new handler installed: " (:installed result)))
+               (println (str "  check: " (:tested (:report (last attempts)))
+                             " msgs tested, all passed")))
+             (do
+               (println (str "  failed after " (count (:attempts result)) " attempts"))
+               (doseq [a (:attempts result)]
+                 (println (str "    attempt " (:attempt a) ": " (:status a)
+                               (when (= (:status a) :failed)
+                                 (str " (" (:failed (:report a)) "/" (:tested (:report a)) " failed)")))))))
+           result))))))

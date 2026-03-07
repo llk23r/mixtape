@@ -102,16 +102,108 @@ defmodule Mixtape.Runtime do
   defp compile_sources! do
     all_paths = framework_clje_path() ++ clje_paths()
 
-    all_paths
-    |> Enum.flat_map(fn path ->
-      path
-      |> Path.join("**/*.clje")
-      |> Path.wildcard()
-    end)
-    |> Enum.uniq()
+    files =
+      all_paths
+      |> Enum.flat_map(fn path ->
+        path
+        |> Path.join("**/*.clje")
+        |> Path.wildcard()
+      end)
+      |> Enum.uniq()
+
+    files
+    |> sort_by_deps()
     |> Enum.each(fn path ->
       Logger.debug("Mixtape: compiling #{path}")
       apply(:clj_compiler, :file, [path])
     end)
+  end
+
+  # Topological sort: files that depend on other namespaces compile after them.
+  defp sort_by_deps(files) do
+    # Build namespace → file path map
+    ns_map =
+      files
+      |> Enum.map(fn path -> {namespace_from_path(path), path} end)
+      |> Map.new()
+
+    # Build dependency graph: file → list of namespace deps
+    graph =
+      files
+      |> Enum.map(fn path ->
+        deps = extract_ns_deps(path, Map.keys(ns_map))
+        {path, deps}
+      end)
+      |> Map.new()
+
+    # Topological sort via Kahn's algorithm
+    topo_sort(graph, ns_map)
+  end
+
+  # Convert file path to namespace: "clje/mixtape/agent.clje" → "mixtape.agent"
+  defp namespace_from_path(path) do
+    path
+    |> Path.rootname()
+    |> String.split("/")
+    |> Enum.drop_while(&(&1 != "clje"))
+    |> Enum.drop(1)
+    |> Enum.join(".")
+  end
+
+  # Scan file content for references to known namespaces
+  defp extract_ns_deps(path, known_namespaces) do
+    content = File.read!(path)
+    self_ns = namespace_from_path(path)
+
+    known_namespaces
+    |> Enum.filter(fn ns ->
+      ns != self_ns and String.contains?(content, ns <> "/")
+    end)
+  end
+
+  defp topo_sort(graph, ns_map) do
+    # in_degree: how many deps each file has (that are in our file set)
+    in_degree =
+      graph
+      |> Enum.map(fn {path, deps} ->
+        count = Enum.count(deps, &Map.has_key?(ns_map, &1))
+        {path, count}
+      end)
+      |> Map.new()
+
+    # Start with files that have no deps
+    queue =
+      in_degree
+      |> Enum.filter(fn {_path, deg} -> deg == 0 end)
+      |> Enum.map(fn {path, _} -> path end)
+      |> Enum.sort()
+
+    do_topo_sort(queue, graph, ns_map, in_degree, [])
+  end
+
+  defp do_topo_sort([], _graph, _ns_map, _in_degree, result), do: result
+
+  defp do_topo_sort([current | rest], graph, ns_map, in_degree, result) do
+    current_ns = namespace_from_path(current)
+
+    # Find files that depend on current_ns and decrement their in-degree
+    {new_queue_additions, new_in_degree} =
+      graph
+      |> Enum.reduce({[], in_degree}, fn {path, deps}, {additions, deg} ->
+        if path != current and current_ns in deps do
+          new_deg = Map.update!(deg, path, &(&1 - 1))
+
+          if new_deg[path] == 0 do
+            {[path | additions], new_deg}
+          else
+            {additions, new_deg}
+          end
+        else
+          {additions, deg}
+        end
+      end)
+
+    next_queue = rest ++ Enum.sort(new_queue_additions)
+    do_topo_sort(next_queue, graph, ns_map, new_in_degree, result ++ [current])
   end
 end

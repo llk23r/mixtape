@@ -27,6 +27,7 @@
   [agent msg]
   (mixtape.agent/call (mixtape.registry/resolve agent) msg))
 
+
 (defn ask
   "Get current state of an agent.
 
@@ -131,6 +132,15 @@
      (println p)
      p)))
 
+(defn fix
+  "Auto-fix a crashed agent using an LLM function.
+   llm-fn: (fn [prompt] code-string)
+
+   (fix :name my-llm)
+   (fix :name my-llm {:max-attempts 5})"
+  ([agent llm-fn] (mixtape.evolve/evolve agent llm-fn))
+  ([agent llm-fn opts] (mixtape.evolve/evolve agent llm-fn opts)))
+
 (defn agents
   "List all registered agents with status.
 
@@ -162,6 +172,7 @@ Mixtape REPL — available verbs:
   (trace :name msg)             AST-instrumented handler run
   (check :name code)            Test candidate against history
   (prompt :name)                Generate LLM improvement prompt
+  (fix :name llm-fn)            Auto-fix crashed agent via LLM
   (agents)                      List all registered agents
   (help)                        This message
 
