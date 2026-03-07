@@ -1000,6 +1000,22 @@
                       (if (:recording s) " [RECORDING]" "")))))
     ss))
 
+(defn deep-trace
+  "Full function-call trace — every call, return, timing down to BEAM bytecode.
+
+   (deep-trace :counter {:inc 5})
+   (deep-trace :counter {:inc 5} {:exclude [:erlang :maps]})
+   (deep-trace :counter {:inc 5} {:max_depth 5})"
+  ([agent msg] (deep-trace agent msg {}))
+  ([agent msg opts]
+   (let [elixir-opts (clj_rt/to_list
+                       (reduce-kv (fn [acc k v]
+                         (conj acc #erl[k (if (vector? v) (into [] v) v)]))
+                         [] opts))
+         result (Elixir.Mixtape.Instruments.DeepTrace/trace agent msg elixir-opts)]
+     (Elixir.Mixtape.Instruments.DeepTrace/flamegraph result)
+     result)))
+
 (defn export!
   "Start Prometheus metrics exporter on HTTP port.
 
@@ -1142,6 +1158,7 @@ Mixtape REPL — available verbs:
   (rec \"label\" [:agents])         Record specific agents
   (stop-rec id)                   Stop + show session stats
   (sessions)                      List all sessions
+  (deep-trace :name msg)          Full call tree (bytecode-level)
   (export!)                       Start Prometheus /metrics on :9568
   (export! 9090)                  Custom port
   (unexport!)                     Stop exporter
