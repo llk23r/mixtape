@@ -1,0 +1,78 @@
+(ns mixtape.trace)
+
+;; --- Trace buffer (process dictionary) ---
+
+(defn start-trace!
+  "Clear the trace buffer for a new invocation."
+  []
+  (erlang/put :_trace_bindings []))
+
+(defn capture!
+  "Record a binding name+value. Returns value unchanged (transparent)."
+  [name value]
+  (let [bindings (or (erlang/get :_trace_bindings) [])]
+    (erlang/put :_trace_bindings (conj bindings #erl[name value])))
+  value)
+
+(defn get-trace!
+  "Harvest and clear the trace buffer. Returns list of #erl[name value]."
+  []
+  (let [bindings (or (erlang/get :_trace_bindings) [])]
+    (erlang/erase :_trace_bindings)
+    (vec bindings)))
+
+;; --- AST instrumentation ---
+
+(defn- instrument-bindings
+  "Transform let bindings: [name expr ...] → [name (capture! :name expr) ...]"
+  [bindings-vec]
+  (vec (mapcat
+        (fn [[sym expr]]
+          [sym (list 'mixtape.trace/capture!
+                     (keyword (name sym))
+                     expr)])
+        (partition 2 bindings-vec))))
+
+(defn- instrument-body
+  "Walk a form tree, wrapping let binding values with capture!."
+  [form]
+  (cond
+    ;; let form — instrument bindings, recurse body
+    (and (list? form) (= (first form) 'let))
+    (let [items (vec form)
+          bindings (get items 1)
+          body (subvec items 2)
+          new-bindings (instrument-bindings bindings)
+          new-body (map instrument-body body)]
+      (apply list 'let new-bindings new-body))
+
+    ;; fn form — recurse into body, skip params
+    (and (list? form) (= (first form) 'fn))
+    (let [items (vec form)
+          params (get items 1)
+          body (subvec items 2)
+          new-body (map instrument-body body)
+          ;; Wrap the last expression with :result capture
+          all-but-last (butlast new-body)
+          last-expr (last new-body)
+          traced-last (list 'mixtape.trace/capture! :result last-expr)]
+      (apply list 'fn params (concat all-but-last [traced-last])))
+
+    ;; Other list — recurse into children
+    (list? form)
+    (apply list (map instrument-body form))
+
+    ;; Vector — recurse
+    (vector? form)
+    (mapv instrument-body form)
+
+    ;; Atom — unchanged
+    :else form))
+
+(defn instrument-source
+  "Take handler source string, return instrumented compiled function."
+  [source]
+  (let [form (clj_reader/read source)
+        instrumented (instrument-body form)
+        result (clj_compiler/eval instrumented)]
+    (erlang/element 1 result)))

@@ -56,14 +56,34 @@ defmodule Mixtape.Bridge do
   - `clojerl.List` → Elixir list
   - `:undefined` → nil
   """
-  def to_elixir(%{__type__: :"clojerl.Map", map: map}) do
-    Map.new(map, fn {_hash, {k, v}} -> {to_elixir(k), to_elixir(v)} end)
-  end
-
-  def to_elixir(%{__type__: :"clojerl.Vector", array: arr}) do
-    Enum.map(arr, &to_elixir/1)
-  end
-
   def to_elixir(:undefined), do: nil
-  def to_elixir(other), do: other
+
+  def to_elixir(value) when is_tuple(value) and tuple_size(value) > 0 do
+    case elem(value, 0) do
+      tag when tag in [:clj_vector, :clj_map, :clj_list, :clj_cons, :clj_set] ->
+        apply(:clj_rt, :to_list, [value]) |> Enum.map(&to_elixir/1)
+
+      _ ->
+        value
+    end
+  end
+
+  def to_elixir(value) when is_map(value) do
+    case Map.get(value, :__type__) do
+      :"clojerl.Map" ->
+        apply(:clj_rt, :to_list, [value])
+        |> Enum.map(&to_elixir/1)
+        |> Map.new(fn [k, v] -> {k, v} end)
+
+      nil ->
+        Map.new(value, fn {k, v} -> {to_elixir(k), to_elixir(v)} end)
+
+      _ ->
+        # Other Clojerl types (Vector, List, Set, etc.) → list
+        apply(:clj_rt, :to_list, [value]) |> Enum.map(&to_elixir/1)
+    end
+  end
+
+  def to_elixir(value) when is_list(value), do: Enum.map(value, &to_elixir/1)
+  def to_elixir(value), do: value
 end

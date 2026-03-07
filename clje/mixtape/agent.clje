@@ -1,54 +1,269 @@
 (ns mixtape.agent)
 
-;; --- Agent: a BEAM process that holds state and a behavior function ---
-;; A process loop with pattern-matched messages:
-;;   #erl[:get_state caller]  — sends state back to caller
-;;   #erl[:become new-fn]     — swaps behavior function, keeps state
-;;   anything else            — delegates to handler-fn
+;; --- Agent: a BEAM process with self-recovery + self-knowledge ---
+;;
+;; Internal state map:
+;;   :handler   — current behavior function
+;;   :last-good — last handler that succeeded
+;;   :state     — user state (the value)
+;;   :version   — handler version counter
+;;   :crashes   — list of crash records (most recent first)
+;;   :knowledge — self-knowledge (schema, stats, handler history)
+;;
+;; Message protocol:
+;;   #erl[:get_state caller]     — reply with user state
+;;   #erl[:become new-fn]        — swap handler, keep state, bump version
+;;   #erl[:call caller msg]      — synchronous: try handler, reply with result or crash
+;;   #erl[:get_crashes caller]   — reply with crash list
+;;   #erl[:get_knowledge caller] — reply with self-knowledge
+;;   anything else                — fire-and-forget: try handler, recover silently
+
+;; --- Timing ---
+
+(defn- now-us []
+  (erlang/convert_time_unit (erlang/monotonic_time) :native :microsecond))
+
+;; --- Knowledge helpers ---
+
+(defn- map-keys
+  "Extract keys from a map as a set. Returns #{} for non-maps."
+  [m]
+  (if (map? m)
+    (into #{} (keys m))
+    #{}))
+
+(defn- update-knowledge-success
+  "Update knowledge after a successful message."
+  [knowledge msg new-state duration-us version]
+  (-> knowledge
+      (update :msg_keys_seen into (map-keys msg))
+      (update :state_keys into (map-keys new-state))
+      (update :msgs_processed + 1)
+      (update :total_duration_us + duration-us)
+      (update :handler_msgs
+              (fn [hm] (update hm version (fn [n] (+ (or n 0) 1)))))
+      (update :handler_duration_us
+              (fn [hd] (update hd version (fn [d] (+ (or d 0) duration-us)))))
+      (update :msg_history
+              (fn [h] (if (< (count h) 200)
+                        (conj h msg)
+                        h)))))
+
+(defn- update-knowledge-crash
+  "Update knowledge after a crash."
+  [knowledge msg]
+  (-> knowledge
+      (update :crash_count + 1)
+      (update :msg_history
+              (fn [h] (if (< (count h) 200)
+                        (conj h msg)
+                        h)))))
+
+(defn- make-knowledge
+  "Create initial knowledge map."
+  []
+  {:msg_keys_seen #{}
+   :state_keys #{}
+   :msgs_processed 0
+   :crash_count 0
+   :total_duration_us 0
+   :created_at (now-us)
+   :handler_msgs {}
+   :handler_duration_us {}
+   :msg_history []})
+
+;; --- Handler with timing ---
+
+(defn- try-handle
+  "Call handler, catch any crash. Returns [:ok new-state duration-us] or [:crashed crash-record duration-us]."
+  [handler-fn msg state version]
+  (let [t0 (now-us)]
+    (try
+      (let [result (handler-fn msg state)
+            dur (- (now-us) t0)]
+        [:ok result dur])
+      (catch :error e
+        (let [dur (- (now-us) t0)]
+          [:crashed #erl{:error (str e)
+                         :msg msg
+                         :state_at_crash state
+                         :handler_version version} dur]))
+      (catch :throw e
+        (let [dur (- (now-us) t0)]
+          [:crashed #erl{:error (str "throw:" e)
+                         :msg msg
+                         :state_at_crash state
+                         :handler_version version} dur]))
+      (catch :exit e
+        (let [dur (- (now-us) t0)]
+          [:crashed #erl{:error (str "exit:" e)
+                         :msg msg
+                         :state_at_crash state
+                         :handler_version version} dur])))))
 
 (defn- agent-loop
-  [handler-fn state]
+  [internal]
   (receive*
+   ;; Ask — reply with user state
    #erl[:get_state caller]
    (do
-     (erlang/send caller #erl[:agent_reply state])
-     (agent-loop handler-fn state))
+     (erlang/send caller #erl[:agent_reply (:state internal)])
+     (agent-loop internal))
 
+   ;; Become — swap handler, keep state
    #erl[:become new-fn]
-   (agent-loop new-fn state)
+   (agent-loop (assoc internal
+                 :handler new-fn
+                 :source nil
+                 :version (+ 1 (:version internal))))
 
+   ;; Become with source tracking
+   #erl[:become_with_source new-fn source-str]
+   (agent-loop (assoc internal
+                 :handler new-fn
+                 :source source-str
+                 :version (+ 1 (:version internal))))
+
+   ;; Get source — reply with handler source string
+   #erl[:get_source caller]
+   (do
+     (erlang/send caller #erl[:agent_reply (:source internal)])
+     (agent-loop internal))
+
+   ;; Get crashes — reply with crash list
+   #erl[:get_crashes caller]
+   (do
+     (erlang/send caller #erl[:agent_reply (:crashes internal)])
+     (agent-loop internal))
+
+   ;; Get message history — for pre-install replay
+   #erl[:get_msg_history caller]
+   (do
+     (erlang/send caller #erl[:agent_reply (:msg_history (:knowledge internal))])
+     (agent-loop internal))
+
+   ;; Get knowledge — reply with self-knowledge
+   #erl[:get_knowledge caller]
+   (let [k (:knowledge internal)]
+     (erlang/send caller
+       #erl[:agent_reply
+            #erl{:msg_keys_seen (vec (:msg_keys_seen k))
+                 :state_keys (vec (:state_keys k))
+                 :msgs_processed (:msgs_processed k)
+                 :crash_count (:crash_count k)
+                 :avg_duration_us (if (> (:msgs_processed k) 0)
+                                    (/ (:total_duration_us k) (:msgs_processed k))
+                                    0)
+                 :handler_msgs (:handler_msgs k)
+                 :handler_duration_us (:handler_duration_us k)
+                 :version (:version internal)
+                 :created_at (:created_at k)}])
+     (agent-loop internal))
+
+   ;; Call — synchronous send with reply
+   #erl[:call caller msg]
+   (let [[tag value dur] (try-handle (:handler internal) msg
+                                     (:state internal) (:version internal))]
+     (if (= tag :ok)
+       (do
+         (erlang/send caller #erl[:agent_reply #erl[:ok value]])
+         (agent-loop (assoc internal
+                       :state value
+                       :last-good (:handler internal)
+                       :knowledge (update-knowledge-success
+                                    (:knowledge internal) msg value
+                                    dur (:version internal)))))
+       (do
+         (erlang/send caller #erl[:agent_reply #erl[:crashed value]])
+         (agent-loop (assoc internal
+                       :handler (:last-good internal)
+                       :crashes (into [value] (:crashes internal))
+                       :knowledge (update-knowledge-crash
+                                    (:knowledge internal) msg))))))
+
+   ;; Fire-and-forget — try handler, recover silently on crash
    msg
-   (let [new-state (handler-fn msg state)]
-     (agent-loop handler-fn new-state))))
+   (let [[tag value dur] (try-handle (:handler internal) msg
+                                     (:state internal) (:version internal))]
+     (if (= tag :ok)
+       (agent-loop (assoc internal
+                     :state value
+                     :last-good (:handler internal)
+                     :knowledge (update-knowledge-success
+                                  (:knowledge internal) msg value
+                                  dur (:version internal))))
+       (agent-loop (assoc internal
+                     :handler (:last-good internal)
+                     :crashes (into [value] (:crashes internal))
+                     :knowledge (update-knowledge-crash
+                                  (:knowledge internal) msg)))))))
+
+;; --- Public API ---
 
 (defn spawn-agent
-  "Spawn a new agent process with initial state and handler function.
-   handler-fn: (fn [msg state] -> new-state)
-   Returns the pid."
-  [handler-fn initial-state]
-  (erlang/spawn (fn* [] (agent-loop handler-fn initial-state))))
+  "Spawn a new agent. Returns pid. Optionally stores handler source for tracing."
+  ([handler-fn initial-state]
+   (spawn-agent handler-fn initial-state nil))
+  ([handler-fn initial-state source]
+   (erlang/spawn
+    (fn* [] (agent-loop {:handler handler-fn
+                          :last-good handler-fn
+                          :state initial-state
+                          :source source
+                          :version 1
+                          :crashes []
+                          :knowledge (make-knowledge)})))))
 
 (defn send-msg
-  "Send a message to an agent."
+  "Fire-and-forget send."
   [pid msg]
   (erlang/send pid msg))
 
+(defn call
+  "Synchronous send — returns {:ok, new_state} or {:crashed, crash_record}."
+  [pid msg]
+  (erlang/send pid #erl[:call (erlang/self) msg])
+  (receive* #erl[:agent_reply result] result))
+
 (defn ask
-  "Send :get_state to agent and wait for reply. Returns the state."
+  "Get current user state."
   [pid]
   (erlang/send pid #erl[:get_state (erlang/self)])
   (receive* #erl[:agent_reply state] state))
 
+(defn get-crashes
+  "Get crash history (most recent first)."
+  [pid]
+  (erlang/send pid #erl[:get_crashes (erlang/self)])
+  (receive* #erl[:agent_reply crashes] (vec crashes)))
+
+(defn get-knowledge
+  "Get self-knowledge (schema, stats, handler history)."
+  [pid]
+  (erlang/send pid #erl[:get_knowledge (erlang/self)])
+  (receive* #erl[:agent_reply knowledge] knowledge))
+
 (defn become
-  "Swap the agent's behavior function. State is preserved."
+  "Swap handler function. State preserved."
   [pid new-fn]
   (erlang/send pid #erl[:become new-fn]))
 
 (defn swap-from-string
-  "Compile a string into a function and install it as the agent's behavior.
-   code-str should be a (fn [msg state] ...) expression."
+  "Compile string to function and install as handler. Stores source for tracing."
   [pid code-str]
   (let [form (clj_reader/read code-str)
         result (clj_compiler/eval form)
         new-fn (erlang/element 1 result)]
-    (become pid new-fn)))
+    (erlang/send pid #erl[:become_with_source new-fn code-str])))
+
+(defn get-source
+  "Get handler source string (if installed via swap-from-string)."
+  [pid]
+  (erlang/send pid #erl[:get_source (erlang/self)])
+  (receive* #erl[:agent_reply source] source))
+
+(defn get-msg-history
+  "Get recorded message history (for pre-install replay)."
+  [pid]
+  (erlang/send pid #erl[:get_msg_history (erlang/self)])
+  (receive* #erl[:agent_reply history] (vec history)))
