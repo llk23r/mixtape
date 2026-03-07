@@ -359,7 +359,8 @@ defmodule Mixtape.AgentServer do
       source: s.source,
       version: s.version,
       crashes: s.crashes,
-      knowledge: s.knowledge
+      knowledge: s.knowledge,
+      handler_fn: s.handler_fn
     }
 
     {:reply, snap, s}

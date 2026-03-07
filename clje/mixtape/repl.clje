@@ -728,6 +728,122 @@
   ([agent] (Elixir.Mixtape.Memory/forget agent) (println (str "  memory cleared for " agent)))
   ([agent type] (Elixir.Mixtape.Memory/forget agent type) (println (str "  " type " cleared for " agent))))
 
+;; --- Bisect verbs ---
+
+(defn bisect
+  "Runtime git-bisect: find when a message's behavior changed across handler versions.
+
+   (bisect :counter {:inc 5})
+   (bisect :counter {:inc 5} {:initial_state {:count 0}})"
+  ([agent msg] (bisect agent msg {}))
+  ([agent msg opts]
+   (let [elixir-opts (clj_rt/to_list
+                       (reduce-kv (fn [acc k v] (conj acc #erl[k v])) [] opts))
+         result (Elixir.Mixtape.Bisect/find agent msg elixir-opts)]
+     (println (str "\n=== bisect: " agent " — " (:total_versions result) " versions ==="))
+     (println (str "  msg: " (pr-str (:msg result))))
+     (doseq [v (:versions result)]
+       (println (str "  v" (:version v) ": "
+                     (if (= (:status v) :ok)
+                       (pr-str (:result v))
+                       (str "CRASH — " (:error v))))))
+     (if (seq (:transitions result))
+       (do
+         (println "  transitions:")
+         (doseq [t (:transitions result)]
+           (println (str "    v" (:from_version t) " → v" (:to_version t)
+                         " [" (name (:change t)) "]"))))
+       (println "  (no transitions — behavior unchanged)"))
+     result)))
+
+(defn regressions
+  "Find all messages where current handler differs from a baseline version.
+
+   (regressions :counter 1)
+   (regressions :counter 1 {:initial_state {:count 0}})"
+  ([agent baseline-version] (regressions agent baseline-version {}))
+  ([agent baseline-version opts]
+   (let [elixir-opts (clj_rt/to_list
+                       (reduce-kv (fn [acc k v] (conj acc #erl[k v])) [] opts))
+         result (Elixir.Mixtape.Bisect/regressions agent baseline-version elixir-opts)]
+     (println (str "\n=== regressions: " agent " vs v" baseline-version " ==="))
+     (if (empty? result)
+       (println "  (no regressions — identical behavior)")
+       (doseq [r result]
+         (println (str "  [" (:index r) "] " (pr-str (:msg r))
+                       "  baseline=" (pr-str (:baseline r))
+                       "  current=" (pr-str (:current r))))))
+     result)))
+
+;; --- Path analytics verbs ---
+
+(defn paths
+  "Execution path profile — which paths materialized, how often, at what cost.
+
+   (paths :counter)"
+  [agent]
+  (let [p (Elixir.Mixtape.Paths/profile agent)]
+    (println (str "\n=== paths: " agent " — " (:total_executions p)
+                  " executions, " (:unique_shapes p) " shapes ==="))
+    (doseq [path (:paths p)]
+      (println (str "  " (:input_shape path) " → " (name (:outcome path))
+                    "  " (:count path) "x"
+                    "  avg=" (:avg_us path) "µs"
+                    "  p99=" (:p99_us path) "µs"
+                    (when (:first_seen_version path)
+                      (str "  since v" (:first_seen_version path)))
+                    (when (:error path)
+                      (str "  — " (:error path))))))
+    p))
+
+(defn evolution
+  "How path distribution changed across handler versions.
+
+   (evolution :counter)"
+  ([agent] (evolution agent {}))
+  ([agent opts]
+   (let [elixir-opts (clj_rt/to_list
+                       (reduce-kv (fn [acc k v] (conj acc #erl[k v])) [] opts))
+         result (Elixir.Mixtape.Paths/evolution agent elixir-opts)]
+     (println (str "\n=== evolution: " agent " ==="))
+     (doseq [v result]
+       (println (str "  v" (:version v) ": "
+                     (:ok v) "/" (:total v) " ok"
+                     (when (> (:crashed v) 0) (str "  " (:crashed v) " crashed"))
+                     (when (:error v) (str "  [" (:error v) "]"))))
+       (doseq [s (:shapes v)]
+         (when (> (:crashed s) 0)
+           (println (str "    " (:shape s) ": " (:crashed s) " crashed")))))
+     result)))
+
+(defn hot-path
+  "The most frequently executed path.
+
+   (hot-path :counter)"
+  [agent]
+  (let [h (Elixir.Mixtape.Paths/hot_path agent)]
+    (if h
+      (println (str "  " (:input_shape h) " → " (name (:outcome h))
+                    "  " (:count h) "x  avg=" (:avg_us h) "µs"))
+      (println "  (no paths recorded)"))
+    h))
+
+(defn cold-paths
+  "Rarely exercised paths — likely edge cases needing more testing.
+
+   (cold-paths :counter)
+   (cold-paths :counter 5)    threshold"
+  ([agent] (cold-paths agent 3))
+  ([agent threshold]
+   (let [ps (Elixir.Mixtape.Paths/cold_paths agent threshold)]
+     (if (empty? ps)
+       (println "  (no cold paths)")
+       (doseq [p ps]
+         (println (str "  " (:input_shape p) " → " (name (:outcome p))
+                       "  " (:count p) "x"
+                       "  eg=" (pr-str (:example_msg p))))))
+     ps)))
+
 (defn save
   "Save all agents to a file. Serializes state, source, version, crashes, knowledge.
 
@@ -818,6 +934,14 @@ Mixtape REPL — available verbs:
   (subscribe :all)              All events system-wide
   (unsubscribe :name)           Stop
   (inbox)                       Check mailbox for events
+
+  BISECT + PATHS
+  (bisect :name msg)              Find when msg behavior changed
+  (regressions :name 1)           Diffs vs baseline version
+  (paths :name)                   Path profile (shapes, freq, cost)
+  (evolution :name)               Path distribution across versions
+  (hot-path :name)                Most executed path
+  (cold-paths :name)              Rarely hit paths (edge cases)
 
   LLM API
   (context :name)               Full structured context for LLM (one map)

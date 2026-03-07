@@ -24,3 +24,6 @@ mixtape-*.tar
 
 # Clojerl runtime (fetched by `mix mixtape.setup`)
 /_clojerl/
+
+# Mnesia data directory (persistent memory store)
+Mnesia.*/
