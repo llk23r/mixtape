@@ -14,7 +14,7 @@ defmodule Mixtape.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      extra_applications: [:logger, :mnesia],
       mod: {Mixtape.Application, []}
     ]
   end

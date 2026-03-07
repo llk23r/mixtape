@@ -605,6 +605,129 @@
       (println "  watcher stopped"))
     (println "  no watcher running")))
 
+;; --- LLM API verbs ---
+
+(defn context
+  "Full structured context for an LLM — everything needed in one map.
+
+   (context :counter)"
+  [agent]
+  (let [ctx (Elixir.Mixtape.LLM/context agent)]
+    (println (str "\n=== context: " agent " ==="))
+    (println (str "  role: " (:role ctx) "  version: " (:version ctx)))
+    (println (str "  state: " (pr-str (:state ctx))))
+    (println (str "  schema: " (pr-str (:state_schema ctx))))
+    (println (str "  msgs: " (:msgs_processed ctx) "  handlers: " (:handler_count ctx)))
+    (let [p (:msg_profile ctx)]
+      (println (str "  msg profile: " (:total p) " msgs, " (count (:shapes p)) " shapes"))
+      (doseq [s (:shapes p)]
+        (println (str "    " (:shape s) ": " (:count s) "x"))))
+    (println (str "  hard cases: " (pr-str (:hard_cases ctx))))
+    (when (:latest_crash ctx)
+      (println (str "  latest crash: " (:error (:latest_crash ctx)))))
+    (when (seq (:learnings ctx))
+      (println (str "  learnings: " (pr-str (:learnings ctx)))))
+    (when (seq (:invariants ctx))
+      (println (str "  invariants: " (pr-str (:invariants ctx)))))
+    (when (seq (:failed_attempts ctx))
+      (println (str "  failed attempts: " (count (:failed_attempts ctx)))))
+    ctx))
+
+(defn test-candidates
+  "Batch test handler candidates against message history + hard cases.
+   Zero side effects on the live agent.
+
+   (test-candidates :counter [fn1 fn2 fn3])
+   (test-candidates :counter [fn1 fn2] {:initial_state {:count 0}})"
+  ([agent candidates] (test-candidates agent candidates {}))
+  ([agent candidates opts]
+   (let [elixir-opts (clj_rt/to_list
+                       (reduce-kv (fn [acc k v] (conj acc #erl[k v])) [] opts))
+         results (Elixir.Mixtape.LLM/test_candidates agent
+                   (clj_rt/to_list candidates) elixir-opts)]
+     (println (str "\n=== test candidates: " agent " ==="))
+     (doseq [[r i] (map vector results (range))]
+       (println (str "  C" (inc i) ": " (:verdict r)
+                     "  " (:passed r) "/" (:total r) " pass"
+                     "  hard=" (:hard_cases_passed r) "/" (:hard_cases_total r)))
+       (when-let [f (:first_failure r)]
+         (println (str "    first fail: " (pr-str (:msg f)) " — " (:error f)))))
+     results)))
+
+(defn msg-profile
+  "Message shape distribution — what messages look like and how often.
+
+   (msg-profile :counter)"
+  [agent]
+  (let [p (Elixir.Mixtape.LLM/msg_profile agent)]
+    (println (str "\n=== msg profile: " agent " — " (:total p) " messages ==="))
+    (doseq [s (:shapes p)]
+      (let [ranges (when (:value_ranges s)
+                     (str "  " (pr-str (:value_ranges s))))]
+        (println (str "  " (:shape s) ": " (:count s) "x"
+                      "  eg=" (pr-str (:example s))
+                      (or ranges "")))))
+    p))
+
+(defn hard-cases
+  "Messages that have crashed any previous handler version.
+
+   (hard-cases :counter)"
+  [agent]
+  (let [cases (Elixir.Mixtape.LLM/hard_cases agent)]
+    (if (empty? cases)
+      (println "  (no crashes recorded)")
+      (doseq [c cases]
+        (println (str "  " (pr-str c)))))
+    cases))
+
+(defn learn!
+  "Store a learning for an agent (persists in Mnesia across restarts).
+
+   (learn! :counter \"nil :inc values cause ArithmeticError\")
+   (learn! :counter \"negative values are valid — user confirmed\")"
+  [agent text]
+  (Elixir.Mixtape.Memory/learn agent text)
+  (println (str "  learned: " text)))
+
+(defn invariant!
+  "Add an invariant constraint for an agent (persists in Mnesia).
+
+   (invariant! :counter \"count must be non-negative\")"
+  [agent text]
+  (Elixir.Mixtape.Memory/add_invariant agent text)
+  (println (str "  invariant: " text)))
+
+(defn memory
+  "Show all persistent LLM knowledge for an agent.
+
+   (memory :counter)"
+  [agent]
+  (let [learnings (Elixir.Mixtape.Memory/learnings agent)
+        invariants (Elixir.Mixtape.Memory/invariants agent)
+        attempts (Elixir.Mixtape.Memory/attempts agent)]
+    (println (str "\n=== memory: " agent " ==="))
+    (if (and (empty? learnings) (empty? invariants) (empty? attempts))
+      (println "  (empty)")
+      (do
+        (when (seq learnings)
+          (println "  learnings:")
+          (doseq [l learnings] (println (str "    • " l))))
+        (when (seq invariants)
+          (println "  invariants:")
+          (doseq [i invariants] (println (str "    ✓ " i))))
+        (when (seq attempts)
+          (println (str "  failed attempts: " (count attempts))))))
+    {:learnings learnings :invariants invariants :attempts attempts}))
+
+(defn forget!
+  "Clear LLM memory for an agent.
+
+   (forget! :counter)            clear all
+   (forget! :counter :learning)  clear learnings only"
+  ([agent] (Elixir.Mixtape.Memory/forget agent) (println (str "  memory cleared for " agent)))
+  ([agent type] (Elixir.Mixtape.Memory/forget agent type) (println (str "  " type " cleared for " agent))))
+
 (defn save
   "Save all agents to a file. Serializes state, source, version, crashes, knowledge.
 
@@ -695,6 +818,16 @@ Mixtape REPL — available verbs:
   (subscribe :all)              All events system-wide
   (unsubscribe :name)           Stop
   (inbox)                       Check mailbox for events
+
+  LLM API
+  (context :name)               Full structured context for LLM (one map)
+  (test-candidates :name [fns]) Batch test handlers (zero side effects)
+  (msg-profile :name)           Message shape distribution
+  (hard-cases :name)            Crash-causing messages
+  (learn! :name text)           Store a learning (Mnesia, persists)
+  (invariant! :name text)       Add invariant constraint (Mnesia)
+  (memory :name)                Show all LLM knowledge
+  (forget! :name)               Clear LLM memory
 
   EVOLUTION
   (diff :name)                  Diff handler versions
