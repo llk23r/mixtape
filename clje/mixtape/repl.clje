@@ -475,6 +475,136 @@
            (println (str "  " (format-event e))))))
      (count mixtape-msgs))))
 
+(defn poke
+  "Directly mutate agent state without sending a message.
+
+   (poke :counter :count 42)
+   (poke :counter [:config :verbose] false)"
+  [agent key-or-path value]
+  (if (vector? key-or-path)
+    (Elixir.Mixtape.AgentServer/poke agent (clj_rt/to_list key-or-path) value)
+    (Elixir.Mixtape.AgentServer/poke agent key-or-path value))
+  (println (str "  " agent " state: " (pr-str (ask agent)))))
+
+(defn replay
+  "Time-travel: replay message history through a handler.
+   Shows the full state trajectory.
+
+   (replay :counter)                            replay with current handler
+   (replay :counter {:initial_state {:count 0}}) replay from scratch
+   (replay :counter {:from 3 :to 7})            replay range"
+  ([agent] (replay agent {}))
+  ([agent opts]
+   (let [elixir-opts (clj_rt/to_list
+                       (reduce-kv (fn [acc k v] (conj acc #erl[k v])) [] opts))
+         traj (Elixir.Mixtape.Replay/replay agent elixir-opts)]
+     (println (str "\n=== replay: " agent " — " (count traj) " messages ==="))
+     (doseq [step traj]
+       (println (str "  [" (:index step) "] "
+                     (pr-str (:msg step)) " → "
+                     (pr-str (:state step))
+                     (when (= (:status step) :crashed)
+                       (str "  CRASH: " (:error step))))))
+     traj)))
+
+(defn compare-handlers
+  "Time-travel: compare current handler vs candidate on same message history.
+   Shows where they diverge.
+
+   (compare-handlers :counter {:handler_fn my-fn :initial_state {:count 0}})
+   (compare-handlers :counter {:handler \"(fn [msg state] ...)\"})"
+  [agent opts]
+  (let [elixir-opts (clj_rt/to_list
+                      (reduce-kv (fn [acc k v] (conj acc #erl[k v])) [] opts))
+        result (Elixir.Mixtape.Replay/compare agent elixir-opts)]
+    (println (str "\n=== compare: " agent " ==="))
+    (println (str "  " (:total_messages (:summary result)) " messages replayed"))
+    (println (str "  original crashes:  " (:original_crashes (:summary result))))
+    (println (str "  candidate crashes: " (:candidate_crashes (:summary result))))
+    (if (:diverged_at result)
+      (do
+        (println (str "  DIVERGED at message " (:diverged_at result)))
+        (doseq [d (take 5 (:diffs result))]
+          (println (str "    [" (:index d) "] orig=" (pr-str (:original d))
+                        "  cand=" (pr-str (:candidate d))))))
+      (println "  IDENTICAL — no divergence"))
+    result))
+
+(defn advise
+  "Add middleware around handler execution.
+
+   (advise :counter :before :logger (fn [msg state] (println \"incoming:\" msg)))
+   (advise :counter :after  :alert  (fn [msg old new] (when (> (:count new) 100) (println \"ALERT!\"))))
+   (advise :counter :around :double (fn [handler msg state] (handler msg (update state :count * 2))))"
+  [agent position id fun]
+  (Elixir.Mixtape.AgentServer/advise agent position id fun)
+  (println (str "  " position " middleware :" id " installed on " agent)))
+
+(defn unadvise
+  "Remove middleware.
+
+   (unadvise :counter :before :logger)
+   (unadvise :counter :all)"
+  ([agent position id]
+   (Elixir.Mixtape.AgentServer/unadvise agent position id)
+   (println (str "  " position " middleware :" id " removed from " agent)))
+  ([agent position]
+   (Elixir.Mixtape.AgentServer/unadvise agent position)
+   (println (str "  all " position " middleware removed from " agent))))
+
+(defn on-crash
+  "Set crash recovery strategy. Handler receives crash context, returns strategy.
+
+   (on-crash :name (fn [crash] :skip))               drop bad messages
+   (on-crash :name (fn [crash] :rollback))            revert handler (default)
+   (on-crash :name (fn [crash] {:use_value {:x 0}}))  inject replacement state
+   (on-crash :name (fn [crash] {:fix code-string}))   compile and install fix
+   (on-crash :name nil)                               restore default rollback"
+  [agent handler]
+  (Elixir.Mixtape.AgentServer/on_crash agent handler)
+  (if handler
+    (println (str "  crash handler set for " agent))
+    (println (str "  crash handler cleared for " agent " (default rollback)"))))
+
+(defn watch
+  "Pattern-filtered event watcher. Spawns a process that prints matching events.
+
+   (watch :counter)                              all events for :counter
+   (watch :counter (fn [e] (= (:type e) :crash)))  only crashes
+   (watch :all (fn [e] (> (or (:duration_us e) 0) 1000)))  slow messages
+   (unwatch)                                     stop watching"
+  ([agent] (watch agent nil))
+  ([agent pred]
+   ;; Kill existing watcher if any
+   (when-let [old (erlang/get :mixtape_watcher)]
+     (erlang/exit old :kill)
+     (erlang/erase :mixtape_watcher))
+   ;; Use an Elixir GenServer as the watcher — it subscribes and prints
+   (let [topic (if (= agent :all) :all agent)
+         filter-fn (or pred (fn [_] true))
+         format-fn (fn [e] (format-event e))
+         result (Elixir.Mixtape.Watcher/start_link
+                  (clj_rt/to_list
+                    [#erl[:topic topic]
+                     #erl[:filter_fn filter-fn]
+                     #erl[:format_fn format-fn]]))
+         watcher (erlang/element 2 result)]
+     (erlang/put :mixtape_watcher watcher)
+     (println (str "watching " agent (if pred " (filtered)" "")
+                   " — use (unwatch) to stop")))))
+
+(defn unwatch
+  "Stop the event watcher.
+
+   (unwatch)"
+  []
+  (if-let [w (erlang/get :mixtape_watcher)]
+    (do
+      (erlang/exit w :kill)
+      (erlang/erase :mixtape_watcher)
+      (println "  watcher stopped"))
+    (println "  no watcher running")))
+
 (defn save
   "Save all agents to a file. Serializes state, source, version, crashes, knowledge.
 
@@ -524,45 +654,54 @@
   (println "
 Mixtape REPL — available verbs:
 
-  (spawn code state)            Spawn supervised agent, returns pid
-  (spawn code state {:name :x}) Spawn named agent
-  (send! :name msg)             Synchronous send (via GenServer)
+  LIFECYCLE
+  (spawn code state {:name :x}) Spawn supervised agent
+  (send! :name msg)             Synchronous send
   (ask :name)                   Get current state
   (become :name code)           Hot-swap handler
+  (poke :name :key value)       Directly mutate state
+  (agents)                      List all registered agents
+  (save) / (restore)            Image persistence
 
+  OBSERVABILITY
   (inspect :name)               Full agent description
-  (inspect :name :state)        Drill into state
-  (inspect :name [:a :b])       Drill by path
+  (inspect :name :state)        Drill into state / crashes / handlers / schema
   (metal :name)                 BEAM-level metrics
+  (catalog)                     Rich listing (version, msgs, memory, previews)
+  (describe :name)              Typed state shape tree
+  (describe :name [:path])      Drill into nested state
+
+  TRACING
+  (spy :name)                   OTP sys:trace (live GenServer protocol)
+  (watch :name)                 PubSub event stream
+  (watch :name pred-fn)         Filtered event stream
+  (unwatch)                     Stop watching
   (trace :name msg)             AST-instrumented handler run
-  (spy :name)                   OTP sys:trace — live GenServer call/reply
-  (spy :name :off)              Stop OTP tracing
-  (state :name)                 Raw GenServer internal state
   (journey [:a :b] msg)         Pipeline trace with timing
-  (diff :name)                  Diff last two handler versions
+
+  TIME-TRAVEL
+  (replay :name)                Replay message history through handler
+  (replay :name {:from 5 :to 10})  Replay range
+  (compare-handlers :name opts) Compare handlers, find divergence
+
+  MIDDLEWARE
+  (advise :name :before :id fn) Before/after/around hooks
+  (unadvise :name :before :id)  Remove hook
+  (on-crash :name handler-fn)   Programmable crash recovery strategy
+  (on-crash :name nil)          Restore default rollback
+
+  REACTIVE
+  (subscribe :name)             PubSub event subscription
+  (subscribe :all)              All events system-wide
+  (unsubscribe :name)           Stop
+  (inbox)                       Check mailbox for events
+
+  EVOLUTION
+  (diff :name)                  Diff handler versions
   (who :msg-key)                Find agents handling a message key
-
-  (catalog)                     Rich agent listing (version, msgs, memory, previews)
-  (describe :name)              Typed state shape tree (for GUI tree-views)
-  (describe :name [:path])      Drill into nested state path
-  (subscribe :name)             Reactive event subscription (PubSub)
-  (subscribe :all)              Subscribe to all agent events
-  (unsubscribe :name)           Stop receiving events
-  (inbox)                       Check mailbox for PubSub events
-
-  (timeline)                    System-wide event log (with layer tags)
-  (timeline :name)              Events for one agent
   (check :name code)            Test candidate against history
   (prompt :name)                Generate LLM improvement prompt
   (fix :name llm-fn)            Auto-fix crashed agent via LLM
+  (timeline)                    System-wide event log
 
-  (save)                        Save all agents to file
-  (save \"path\")                 Save to custom path
-  (restore)                     Restore agents from file
-  (restore \"path\")              Restore from custom path
-  (agents)                      List all registered agents
-  (help)                        This message
-
-All verbs accept agent name (keyword) or pid.
-Agents are supervised — if a process dies, it can be restarted.
-Handler crashes are caught in-process — the agent never dies from bad code."))
+  (help)                        This message"))
