@@ -329,6 +329,41 @@
          (println (str "  " (format-event e)))))
      recent)))
 
+(defn spy
+  "Turn on OTP sys:trace for an agent. Shows every GenServer call/reply live.
+   This is BEAM-native tracing — zero instrumentation, production-grade.
+
+   (spy :counter)         start tracing
+   (spy :counter :off)    stop tracing"
+  ([agent]
+   (let [pid (mixtape.registry/resolve agent)]
+     (sys/trace pid true)
+     (println (str "tracing " agent " — all GenServer calls will print to stdout"))
+     (println "  use (spy :counter :off) to stop")))
+  ([agent mode]
+   (let [pid (mixtape.registry/resolve agent)]
+     (sys/trace pid false)
+     (println (str "tracing stopped for " agent)))))
+
+(defn state
+  "Get OTP sys:get_state — the raw GenServer state (internal, not user state).
+   Shows handler version, crash count, knowledge stats — the full internal picture.
+
+   (state :counter)"
+  [agent]
+  (let [pid (mixtape.registry/resolve agent)
+        raw (sys/get_state pid)]
+    (println (str "\n=== genserver state: " agent " ==="))
+    (println (str "  handler v" (:version raw)))
+    (println (str "  source: " (let [s (:source raw)]
+                                 (if (> (count s) 60)
+                                   (str (subs s 0 57) "...")
+                                   s))))
+    (println (str "  crashes: " (count (:crashes raw))))
+    (println (str "  user state: " (pr-str (:state raw))))
+    (println (str "  knowledge keys: " (pr-str (keys (:knowledge raw)))))
+    raw))
+
 (defn agents
   "List all registered agents with status.
 
@@ -402,6 +437,9 @@ Mixtape REPL — available verbs:
   (inspect :name [:a :b])       Drill by path
   (metal :name)                 BEAM-level metrics
   (trace :name msg)             AST-instrumented handler run
+  (spy :name)                   OTP sys:trace — live GenServer call/reply
+  (spy :name :off)              Stop OTP tracing
+  (state :name)                 Raw GenServer internal state
   (journey [:a :b] msg)         Pipeline trace with timing
   (diff :name)                  Diff last two handler versions
   (who :msg-key)                Find agents handling a message key
