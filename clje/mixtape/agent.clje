@@ -70,7 +70,8 @@
    :created_at (now-us)
    :handler_msgs {}
    :handler_duration_us {}
-   :msg_history []})
+   :msg_history []
+   :source_history {}})
 
 ;; --- Handler with timing ---
 
@@ -139,10 +140,13 @@
 
    ;; Become — swap handler with source tracking
    #erl[:become new-fn source-str]
-   (agent-loop (assoc internal
-                 :handler new-fn
-                 :source source-str
-                 :version (+ 1 (:version internal))))
+   (let [new-version (+ 1 (:version internal))]
+     (agent-loop (-> internal
+                     (assoc :handler new-fn
+                            :source source-str
+                            :version new-version)
+                     (update-in [:knowledge :source_history]
+                                assoc new-version source-str))))
 
    ;; Get source — reply with handler source string
    #erl[:get_source caller]
@@ -177,7 +181,8 @@
                  :handler_msgs (:handler_msgs k)
                  :handler_duration_us (:handler_duration_us k)
                  :version (:version internal)
-                 :created_at (:created_at k)}])
+                 :created_at (:created_at k)
+                 :source_history (:source_history k)}])
      (agent-loop internal))
 
    ;; Call — synchronous send with reply
@@ -232,7 +237,8 @@
                           :source source
                           :version 1
                           :crashes []
-                          :knowledge (make-knowledge)})))))
+                          :knowledge (assoc-in (make-knowledge)
+                                              [:source_history 1] source)})))))
 
 (defn send-msg
   "Fire-and-forget send."
@@ -289,3 +295,8 @@
   [pid]
   (erlang/send pid #erl[:get_msg_history (erlang/self)])
   (receive* #erl[:agent_reply history] (vec history)))
+
+(defn get-source-history
+  "Get map of {version => source-string} for all handler versions."
+  [pid]
+  (:source_history (get-knowledge pid)))

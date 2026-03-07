@@ -207,6 +207,57 @@
       [:ok report]
       [:failed report])))
 
+;; --- Diff: compare handler versions ---
+
+(defn- simple-line-diff
+  "Minimal line diff: returns {:added [...] :removed [...] :same n}."
+  [old-lines new-lines]
+  (let [old-set (into #{} old-lines)
+        new-set (into #{} new-lines)
+        removed (filterv (fn [l] (not (contains? new-set l))) old-lines)
+        added   (filterv (fn [l] (not (contains? old-set l))) new-lines)
+        same    (count (filterv (fn [l] (contains? old-set l)) new-lines))]
+    {:removed removed :added added :same same}))
+
+(defn handler-diff
+  "Compare source of two handler versions. Returns diff map."
+  ([agent]
+   (let [pid (mixtape.registry/resolve agent)
+         k (mixtape.agent/get-knowledge pid)
+         v (:version k)]
+     (if (< v 2)
+       {:error "Only one handler version — nothing to diff"}
+       (handler-diff agent (- v 1) v))))
+  ([agent v1 v2]
+   (let [pid (mixtape.registry/resolve agent)
+         history (:source_history (mixtape.agent/get-knowledge pid))
+         src1 (get history v1)
+         src2 (get history v2)]
+     (cond
+       (nil? src1) {:error (str "No source for v" v1)}
+       (nil? src2) {:error (str "No source for v" v2)}
+       (= src1 src2) {:v1 v1 :v2 v2 :changed false}
+       :else
+       (let [lines1 (clojure.string/split-lines src1)
+             lines2 (clojure.string/split-lines src2)
+             d (simple-line-diff lines1 lines2)]
+         {:v1 v1 :v2 v2 :changed true
+          :removed (:removed d) :added (:added d)
+          :same (:same d)
+          :src1 src1 :src2 src2})))))
+
+;; --- Who: cross-agent schema query ---
+
+(defn who
+  "Find agents whose inferred schema includes a given message key."
+  [msg-key]
+  (let [entries (mixtape.registry/list-all)]
+    (filterv
+      (fn [[agent-name _pid]]
+        (let [k (knowledge agent-name)]
+          (contains? (:msg_keys_seen (:schema k)) msg-key)))
+      entries)))
+
 ;; --- Prompt: context-as-prompt for LLM self-improvement ---
 
 (defn- sample-messages
