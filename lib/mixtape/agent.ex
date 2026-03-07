@@ -19,7 +19,7 @@ defmodule Mixtape.Agent do
   Synchronous send — returns {:ok, new_state} or {:crashed, crash_record}.
   """
   def send(agent, msg) do
-    Mixtape.AgentServer.send_msg(agent, msg)
+    Mixtape.AgentServer.send_msg(agent, msg, origin: :elixir_api)
   end
 
   @doc """
@@ -33,7 +33,7 @@ defmodule Mixtape.Agent do
   Swap handler from a code string. State preserved.
   """
   def become(agent, handler_code) when is_binary(handler_code) do
-    Mixtape.AgentServer.become_from_string(agent, handler_code)
+    Mixtape.AgentServer.become_from_string(agent, handler_code, origin: :elixir_api)
   end
 
   @doc """

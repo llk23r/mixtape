@@ -82,13 +82,22 @@ defmodule Mixtape.AgentServer do
     end
   end
 
-  def send_msg(agent, msg), do: GenServer.call(resolve(agent), {:msg, msg})
-  def ask(agent), do: GenServer.call(resolve(agent), :get_state)
-  def become(agent, new_fn, source \\ "<compiled>"), do: GenServer.call(resolve(agent), {:become, new_fn, source})
+  def send_msg(agent, msg, opts \\ []) do
+    origin = Keyword.get(opts, :origin, :elixir_api)
+    GenServer.call(resolve(agent), {:msg, msg, origin})
+  end
 
-  def become_from_string(agent, code_str) do
+  def ask(agent), do: GenServer.call(resolve(agent), :get_state)
+
+  def become(agent, new_fn, source \\ "<compiled>", opts \\ []) do
+    origin = Keyword.get(opts, :origin, :elixir_api)
+    GenServer.call(resolve(agent), {:become, new_fn, source, origin})
+  end
+
+  def become_from_string(agent, code_str, opts \\ []) do
     new_fn = compile_source(code_str)
-    GenServer.call(resolve(agent), {:become, new_fn, code_str})
+    origin = Keyword.get(opts, :origin, :elixir_api)
+    GenServer.call(resolve(agent), {:become, new_fn, code_str, origin})
   end
 
   def get_crashes(agent), do: GenServer.call(resolve(agent), :get_crashes)
@@ -136,7 +145,9 @@ defmodule Mixtape.AgentServer do
   end
 
   @impl true
-  def handle_call({:msg, msg}, _from, %__MODULE__{} = s) do
+  def handle_call({:msg, msg}, from, s), do: handle_call({:msg, msg, :unknown}, from, s)
+
+  def handle_call({:msg, msg, origin}, _from, %__MODULE__{} = s) do
     t0 = :erlang.monotonic_time(:microsecond)
 
     case try_handle(s.handler_fn, msg, s.state, s.version) do
@@ -147,7 +158,7 @@ defmodule Mixtape.AgentServer do
           s.knowledge
           |> update_knowledge_success(msg, new_state, dur, s.version)
 
-        emit(:msg, s, %{duration_us: dur, status: :ok})
+        emit(:msg, s, %{duration_us: dur, status: :ok, origin: origin})
 
         new_s = %{s |
           state: new_state,
@@ -166,7 +177,8 @@ defmodule Mixtape.AgentServer do
         emit(:crash, s, %{
           error: crash_record.error,
           version: s.version,
-          duration_us: dur
+          duration_us: dur,
+          origin: origin
         })
 
         new_s = %{s |
@@ -182,13 +194,15 @@ defmodule Mixtape.AgentServer do
 
   def handle_call(:get_state, _from, s), do: {:reply, s.state, s}
 
-  def handle_call({:become, new_fn, source}, _from, s) do
+  def handle_call({:become, new_fn, source}, from, s), do: handle_call({:become, new_fn, source, :unknown}, from, s)
+
+  def handle_call({:become, new_fn, source, origin}, _from, s) do
     new_version = s.version + 1
 
     new_knowledge =
       put_in(s.knowledge, [:source_history, new_version], source)
 
-    emit(:become, s, %{version: new_version, source_preview: String.slice(source, 0..59)})
+    emit(:become, s, %{version: new_version, source_preview: String.slice(source, 0..59), origin: origin})
 
     new_s = %{s |
       handler_fn: new_fn,

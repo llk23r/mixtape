@@ -52,7 +52,7 @@
 
    (send! :counter {:inc 5})"
   [agent msg]
-  (gs-call agent #erl[:msg msg]))
+  (gs-call agent #erl[:msg msg :clojerl_repl]))
 
 (defn ask
   "Get current state of an agent.
@@ -67,7 +67,7 @@
    (become :counter \"(fn [msg state] (update state :count + (* 2 (:inc msg))))\")"
   [agent handler-code]
   (let [handler-fn (compile-handler handler-code)]
-    (gs-call agent #erl[:become handler-fn handler-code])
+    (gs-call agent #erl[:become handler-fn handler-code :clojerl_repl])
     (println (str "handler updated for " agent))))
 
 (defn inspect
@@ -287,9 +287,14 @@
 
 (defn- format-event [e]
   (let [t (:type e)
-        layer (or (:layer e) "")]
-    (str (when (not= layer "")
-           (str "[" (name layer) "] "))
+        origin (:origin e)
+        layer (:layer e)
+        tag (cond
+              origin (str "[" (name origin) " → " (name layer) "]")
+              layer  (str "[" (name layer) "]")
+              :else  "")]
+    (str (when (not= tag "")
+           (str tag " "))
          (case t
            :spawn  (str "SPAWN  " (:agent e) " → " (:pid e))
            :become (str "BECOME " (:agent e) " v" (:version e)
