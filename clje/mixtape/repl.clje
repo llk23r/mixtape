@@ -3,6 +3,9 @@
 ;; DX conveniences for the Mixtape REPL.
 ;; These are top-level verbs designed for interactive use.
 
+;; Boot timeline on load
+(mixtape.timeline/start!)
+
 (defn spawn
   "Spawn an agent from handler code string and initial state.
    Options: :name to register by atom.
@@ -16,7 +19,8 @@
          handler-fn (erlang/element 1 (clj_compiler/eval form))
          pid (mixtape.agent/spawn-agent handler-fn initial-state handler-code)]
      (when-let [name (:name opts)]
-       (mixtape.registry/register name pid))
+       (mixtape.registry/register name pid)
+       (mixtape.timeline/record-spawn! name pid))
      (println (str "spawned " (or (:name opts) pid)))
      pid)))
 
@@ -25,7 +29,9 @@
 
    (send! :counter {:inc 5})"
   [agent msg]
-  (mixtape.agent/call (mixtape.registry/resolve agent) msg))
+  (let [result (mixtape.agent/call (mixtape.registry/resolve agent) msg)]
+    (mixtape.timeline/record-msg! agent (pr-str msg))
+    result))
 
 (defn ask
   "Get current state of an agent.
@@ -41,36 +47,96 @@
   [agent handler-code]
   (mixtape.agent/swap-from-string
     (mixtape.registry/resolve agent) handler-code)
+  (let [k (mixtape.agent/get-knowledge (mixtape.registry/resolve agent))]
+    (mixtape.timeline/record-become! agent (:version k) handler-code))
   (println (str "handler updated for " agent)))
 
 (defn inspect
-  "Full self-description of an agent: identity, state, schema, crashes, stats.
+  "Full self-description of an agent, or drill into a specific facet.
 
-   (inspect :counter)"
-  [agent]
-  (let [ctx (mixtape.observe/context agent)]
-    (println (str "\n=== " (:name (:identity ctx)) " ==="))
-    (println (str "  pid: " (:pid (:identity ctx))
-                  "  alive: " (:alive (:identity ctx))
-                  "  age: " (:age_ms (:identity ctx)) "ms"))
-    (println (str "  handler v" (:version (:handler ctx))))
-    (println (str "  state: " (pr-str (:current (:state ctx)))))
-    (println (str "  schema: msg=" (pr-str (:msg_keys (:schema ctx)))
-                  " state=" (pr-str (:state_keys (:schema ctx)))))
-    (println (str "  stats: " (:msgs_processed (:stats ctx)) " msgs, "
-                  (:crashes (:stats ctx)) " crashes, "
-                  (:avg_duration_us (:stats ctx)) " µs avg"))
-    (when (seq (:crashes ctx))
-      (println (str "  crashes:"))
-      (doseq [c (:crashes ctx)]
-        (println (str "    v" (:handler_version c) ": " (:error c)))))
-    (when (seq (:handlers ctx))
-      (println (str "  handlers:"))
-      (doseq [h (:handlers ctx)]
-        (println (str "    v" (:version h) ": " (:msgs_processed h) " msgs"
-                      (if (:active h) " (active)"
-                        (str " (" (name (:removed_reason h)) ")"))))))
-    ctx))
+   (inspect :counter)                full overview
+   (inspect :counter :state)         just the state
+   (inspect :counter :crashes)       crash history
+   (inspect :counter :handlers)      handler lineage
+   (inspect :counter :schema)        inferred schema
+   (inspect :counter [:state :nested :key])  drill into state by path"
+  ([agent]
+   (let [ctx (mixtape.observe/context agent)]
+     (println (str "\n=== " (:name (:identity ctx)) " ==="))
+     (println (str "  pid: " (:pid (:identity ctx))
+                   "  alive: " (:alive (:identity ctx))
+                   "  age: " (:age_ms (:identity ctx)) "ms"))
+     (println (str "  handler v" (:version (:handler ctx))))
+     (println (str "  state: " (pr-str (:current (:state ctx)))))
+     (println (str "  schema: msg=" (pr-str (:msg_keys (:schema ctx)))
+                   " state=" (pr-str (:state_keys (:schema ctx)))))
+     (println (str "  stats: " (:msgs_processed (:stats ctx)) " msgs, "
+                   (:crashes (:stats ctx)) " crashes, "
+                   (:avg_duration_us (:stats ctx)) " µs avg"))
+     (when (seq (:crashes ctx))
+       (println (str "  crashes:"))
+       (doseq [c (:crashes ctx)]
+         (println (str "    v" (:handler_version c) ": " (:error c)))))
+     (when (seq (:handlers ctx))
+       (println (str "  handlers:"))
+       (doseq [h (:handlers ctx)]
+         (println (str "    v" (:version h) ": " (:msgs_processed h) " msgs"
+                       (if (:active h) " (active)"
+                         (str " (" (name (:removed_reason h)) ")"))))))
+     ctx))
+  ([agent facet]
+   (let [ctx (mixtape.observe/context agent)]
+     (cond
+       (= facet :state)
+       (let [s (:current (:state ctx))]
+         (println (str "\n=== " (:name (:identity ctx)) " state ==="))
+         (if (map? s)
+           (doseq [[k v] s]
+             (println (str "  " k " = " (pr-str v))))
+           (println (str "  " (pr-str s))))
+         s)
+
+       (= facet :crashes)
+       (let [crashes (:crashes ctx)]
+         (println (str "\n=== " (:name (:identity ctx)) " crashes ==="))
+         (if (empty? crashes)
+           (println "  (none)")
+           (doseq [c crashes]
+             (println (str "  v" (:handler_version c) ": " (:error c)))
+             (when-let [st (:stacktrace c)]
+               (println (str "    at: " (first st))))
+             (println (str "    msg: " (pr-str (:msg c))))))
+         crashes)
+
+       (= facet :handlers)
+       (let [handlers (:handlers ctx)]
+         (println (str "\n=== " (:name (:identity ctx)) " handlers ==="))
+         (doseq [h handlers]
+           (println (str "  v" (:version h) ": " (:msgs_processed h) " msgs"
+                         (if (:active h) " (active)"
+                           (str " (" (name (:removed_reason h)) ")")))))
+         handlers)
+
+       (= facet :schema)
+       (let [s (:schema ctx)]
+         (println (str "\n=== " (:name (:identity ctx)) " schema ==="))
+         (println (str "  msg keys:   " (pr-str (:msg_keys s))))
+         (println (str "  state keys: " (pr-str (:state_keys s))))
+         s)
+
+       (vector? facet)
+       (let [s (:current (:state ctx))
+             v (get-in s facet)]
+         (println (str "\n=== " (:name (:identity ctx)) " " (pr-str facet) " ==="))
+         (println (str "  " (pr-str v)))
+         v)
+
+       :else
+       (let [s (:current (:state ctx))
+             v (get s facet)]
+         (println (str "\n=== " (:name (:identity ctx)) " " facet " ==="))
+         (println (str "  " (pr-str v)))
+         v)))))
 
 (defn metal
   "BEAM-level metrics for an agent.
@@ -200,6 +266,37 @@
         (println (str "  " agent-name))))
     (mapv first matches)))
 
+(defn- format-event [e]
+  (let [t (:type e)]
+    (str (case t
+           :spawn  (str "SPAWN  " (:agent e) " → " (:pid e))
+           :become (str "BECOME " (:agent e) " v" (:version e)
+                        " " (:source-preview e))
+           :crash  (str "CRASH  " (:agent e) " v" (:version e)
+                        " " (:error e))
+           :msg    (str "MSG    " (:agent e) " ← " (:preview e))
+           (str (name t) " " (pr-str e))))))
+
+(defn timeline
+  "Show system-wide event timeline.
+
+   (timeline)           last 20 events
+   (timeline :counter)  events for one agent
+   (timeline 50)        last 50 events"
+  ([] (timeline 20))
+  ([arg]
+   (let [events (if (keyword? arg)
+                  (mixtape.timeline/events arg)
+                  (mixtape.timeline/events))
+         n (if (keyword? arg) (count events) (min arg (count events)))
+         recent (subvec events (max 0 (- (count events) n)))]
+     (println (str "\n=== timeline: " (count recent) " events ==="))
+     (if (empty? recent)
+       (println "  (no events)")
+       (doseq [e recent]
+         (println (str "  " (format-event e)))))
+     recent)))
+
 (defn agents
   "List all registered agents with status.
 
@@ -226,13 +323,18 @@ Mixtape REPL — available verbs:
   (send! :name msg)             Synchronous send
   (ask :name)                   Get current state
   (become :name code)           Hot-swap handler
+
   (inspect :name)               Full agent description
+  (inspect :name :state)        Drill into state
+  (inspect :name [:a :b])       Drill by path
   (metal :name)                 BEAM-level metrics
   (trace :name msg)             AST-instrumented handler run
   (journey [:a :b] msg)         Pipeline trace with timing
   (diff :name)                  Diff last two handler versions
-  (diff :name v1 v2)            Diff specific versions
   (who :msg-key)                Find agents handling a message key
+
+  (timeline)                    System-wide event log
+  (timeline :name)              Events for one agent
   (check :name code)            Test candidate against history
   (prompt :name)                Generate LLM improvement prompt
   (fix :name llm-fn)            Auto-fix crashed agent via LLM

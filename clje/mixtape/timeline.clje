@@ -1,0 +1,90 @@
+(ns mixtape.timeline)
+
+;; System-wide event log.
+;; A single BEAM process that records spawn, become, crash, and message events
+;; with timestamps. Queryable by agent or globally.
+
+(defn- now-ms []
+  (erlang/convert_time_unit (erlang/monotonic_time) :native :millisecond))
+
+(defn- timeline-loop
+  [log max-events]
+  (receive*
+   #erl[:record event caller]
+   (let [stamped (assoc event :t (now-ms))
+         trimmed (if (>= (count log) max-events)
+                   (subvec log 1)
+                   log)]
+     (erlang/send caller #erl[:ok])
+     (timeline-loop (conj trimmed stamped) max-events))
+
+   #erl[:query caller]
+   (do
+     (erlang/send caller #erl[:timeline_reply log])
+     (timeline-loop log max-events))
+
+   #erl[:query_agent agent-name caller]
+   (let [filtered (filterv (fn [e] (= (:agent e) agent-name)) log)]
+     (erlang/send caller #erl[:timeline_reply filtered])
+     (timeline-loop log max-events))
+
+   #erl[:clear caller]
+   (do
+     (erlang/send caller #erl[:ok])
+     (timeline-loop [] max-events))))
+
+;; --- Singleton management ---
+
+(defn start!
+  "Start the timeline process. Idempotent — returns existing pid if running."
+  ([] (start! 1000))
+  ([max-events]
+   (let [existing (erlang/whereis :mixtape_timeline)]
+     (if (and existing (erlang/is_process_alive existing))
+       existing
+       (let [pid (erlang/spawn (fn* [] (timeline-loop [] max-events)))]
+         (erlang/register :mixtape_timeline pid)
+         pid)))))
+
+(defn- tl-pid []
+  (let [pid (erlang/whereis :mixtape_timeline)]
+    (when (nil? pid) (start!))
+    (or pid (erlang/whereis :mixtape_timeline))))
+
+;; --- Recording ---
+
+(defn record!
+  "Record an event. Keys: :type, :agent, and any additional data."
+  [event]
+  (erlang/send (tl-pid) #erl[:record event (erlang/self)])
+  (receive* #erl[:ok] :ok))
+
+(defn record-spawn! [agent-name pid]
+  (record! {:type :spawn :agent agent-name :pid pid}))
+
+(defn record-become! [agent-name version source]
+  (record! {:type :become :agent agent-name :version version
+            :source-preview (if (> (count source) 60)
+                              (str (subs source 0 57) "...")
+                              source)}))
+
+(defn record-crash! [agent-name version error]
+  (record! {:type :crash :agent agent-name :version version :error error}))
+
+(defn record-msg! [agent-name msg-preview]
+  (record! {:type :msg :agent agent-name :preview msg-preview}))
+
+;; --- Querying ---
+
+(defn events
+  "Get all events, or events for a specific agent."
+  ([]
+   (erlang/send (tl-pid) #erl[:query (erlang/self)])
+   (receive* #erl[:timeline_reply result] result))
+  ([agent-name]
+   (erlang/send (tl-pid) #erl[:query_agent agent-name (erlang/self)])
+   (receive* #erl[:timeline_reply result] result)))
+
+(defn clear! []
+  (erlang/send (tl-pid) #erl[:clear (erlang/self)])
+  (receive* #erl[:ok] :ok))
