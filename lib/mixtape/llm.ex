@@ -157,6 +157,365 @@ defmodule Mixtape.LLM do
   @doc "Add an invariant (delegates to Memory)."
   def add_invariant(agent, text), do: Memory.add_invariant(agent, text)
 
+  # --- Slice -----------------------------------------------------------------
+
+  @doc """
+  Narrow zoom into one dimension of an agent's structured context.
+
+  RLM-style: rather than `context/1` returning the whole payload, an
+  orchestrator can ask for just the slice it needs to decide where to look
+  next. Out-of-range or empty slices return `[]` / `nil` rather than raising.
+
+  Supported `kind` values:
+
+    * `:history`   — `[from:, to:, where:, replay:]` returns trajectory
+                     entries `%{index, msg, state, status}` (or `%{index, msg}`
+                     when `replay: false`). `:where` is a 1-arity predicate
+                     applied to each `msg`.
+    * `:crashes`   — `[version:, matching:]` filters the crash list.
+    * `:paths`     — `[outcome:, shape:]` filters `Mixtape.Paths.profile/1`.
+    * `:state`     — `[path:]` returns `Mixtape.Introspect.describe/2`.
+    * `:source`    — `[version:]` returns the handler source for that version
+                     (default: current).
+    * `:schema`    — returns `%{msg_keys: [...], state_keys: [...]}`.
+    * `:learnings` — `[matching:]` (string substring, regex, or 1-arity fn).
+
+      LLM.slice(:counter, :history, from: 47, to: 50)
+      LLM.slice(:counter, :crashes, version: 2)
+      LLM.slice(:counter, :paths, outcome: :crashed)
+      LLM.slice(:counter, :state, path: [:items])
+      LLM.slice(:counter, :source, version: 1)
+      LLM.slice(:counter, :learnings, matching: ~r/nil/)
+  """
+  def slice(agent, kind, opts \\ [])
+
+  def slice(agent, :history, opts) do
+    snapshot = AgentServer.get_snapshot(agent)
+    knowledge = snapshot[:knowledge] || %{}
+    history = knowledge[:msg_history] || []
+    total = length(history)
+
+    if total == 0 do
+      []
+    else
+      from = Keyword.get(opts, :from, 0)
+      to = Keyword.get(opts, :to, total - 1)
+      do_replay = Keyword.get(opts, :replay, true)
+      where = Keyword.get(opts, :where)
+
+      cond do
+        from >= total or to < from ->
+          []
+
+        do_replay ->
+          handler_fn = snapshot[:handler_fn]
+
+          Mixtape.Replay.replay(agent,
+            handler_fn: handler_fn,
+            from: from,
+            to: min(to, total - 1)
+          )
+          |> apply_where(where, & &1.msg)
+
+        true ->
+          history
+          |> Enum.with_index()
+          |> Enum.filter(fn {_msg, i} -> i >= from and i <= to end)
+          |> Enum.map(fn {msg, i} -> %{index: i, msg: msg} end)
+          |> apply_where(where, & &1.msg)
+      end
+    end
+  end
+
+  def slice(agent, :crashes, opts) do
+    AgentServer.get_crashes(agent)
+    |> filter_by(opts, :version, fn c, v -> Map.get(c, :handler_version) == v end)
+    |> apply_where(Keyword.get(opts, :matching), & &1)
+  end
+
+  def slice(agent, :paths, opts) do
+    paths = Mixtape.Paths.profile(agent).paths
+    outcome = Keyword.get(opts, :outcome)
+    shape = Keyword.get(opts, :shape)
+
+    paths
+    |> maybe_filter(outcome, fn p -> p.outcome == outcome end)
+    |> maybe_filter(shape, fn p -> p.input_shape == shape end)
+  end
+
+  def slice(agent, :state, opts) do
+    case Keyword.get(opts, :path) do
+      nil -> Mixtape.Introspect.describe(agent)
+      path when is_list(path) -> Mixtape.Introspect.describe(agent, path)
+    end
+  end
+
+  def slice(agent, :source, opts) do
+    snapshot = AgentServer.get_snapshot(agent)
+    knowledge = snapshot[:knowledge] || %{}
+    source_history = knowledge[:source_history] || %{}
+    version = Keyword.get(opts, :version, snapshot[:version])
+    Map.get(source_history, version)
+  end
+
+  def slice(agent, :schema, _opts) do
+    k = AgentServer.get_knowledge(agent)
+
+    %{
+      msg_keys: k[:msg_keys_seen] |> Kernel.||(MapSet.new()) |> MapSet.to_list(),
+      state_keys: k[:state_keys] |> Kernel.||(MapSet.new()) |> MapSet.to_list()
+    }
+  end
+
+  def slice(agent, :learnings, opts) do
+    learnings = Memory.learnings(agent)
+
+    case Keyword.get(opts, :matching) do
+      nil -> learnings
+      %Regex{} = re -> Enum.filter(learnings, &Regex.match?(re, &1))
+      str when is_binary(str) -> Enum.filter(learnings, &String.contains?(&1, str))
+      fun when is_function(fun, 1) -> Enum.filter(learnings, fn l -> safe_pred(fun, l) end)
+    end
+  end
+
+  # --- Fanout ----------------------------------------------------------------
+
+  @doc """
+  Spawn N supervised children with sharded initial state, send one message
+  through each in parallel, and reduce the results.
+
+  RLM's `rlm_map` shape, BEAM-native: each child is a real `AgentServer`
+  under `Mixtape.AgentSupervisor` — full crash containment, full self-knowledge,
+  persistent until `:cleanup`. A child crash is *data*, not an error: it
+  appears as a `:crashed` entry in `:results` and (if `parent` is a named
+  atom and `:record_attempts` is true) as a learning written via
+  `Memory.record_attempt/2`.
+
+  Options:
+
+    * `:msg`              — single message sent to each child (default `:run`).
+    * `:initial_state_fn` — `(shard) -> state_map` (default `& &1`).
+    * `:reduce`           — `([result_map]) -> term()` aggregator (default identity).
+    * `:max_concurrency`  — cap on simultaneous children (default schedulers).
+    * `:budget_us`        — per-child wall-clock budget (default `:infinity`).
+                            Late children get `status: :timeout`.
+    * `:cleanup`          — `:always` | `:on_ok` | `:never` (default `:always`).
+    * `:name_prefix`      — if given, children are named `"<prefix>_<idx>"`
+                            (registered atoms). Omit for anonymous children
+                            tracked by pid only — avoids atom-table growth
+                            across repeated fanouts.
+    * `:record_attempts`  — write crashes/timeouts to parent's Mnesia memory
+                            when `parent` is an atom (default `true`).
+
+      LLM.fanout(:ingest, Enum.chunk_every(records, 100), handler_code,
+        msg: :process,
+        reduce: fn results ->
+          {ok, bad} = Enum.split_with(results, &(&1.status == :ok))
+          %{processed: length(ok), failures: length(bad)}
+        end,
+        budget_us: 2_000_000,
+        cleanup: :on_ok)
+  """
+  def fanout(parent, shards, handler, opts \\ []) when is_list(shards) do
+    msg = Keyword.get(opts, :msg, :run)
+    init_fn = Keyword.get(opts, :initial_state_fn, & &1)
+    reduce_fn = Keyword.get(opts, :reduce, & &1)
+    max_conc = Keyword.get(opts, :max_concurrency, System.schedulers_online())
+    budget_us = Keyword.get(opts, :budget_us, :infinity)
+    cleanup = Keyword.get(opts, :cleanup, :always)
+    record_attempts? = Keyword.get(opts, :record_attempts, true)
+    name_prefix = Keyword.get(opts, :name_prefix)
+
+    run_id = System.unique_integer([:positive])
+
+    handler_fn = compile_or_pass(handler)
+    source = if is_binary(handler), do: handler, else: "<compiled>"
+
+    task_timeout =
+      case budget_us do
+        :infinity -> :infinity
+        us when is_integer(us) -> max(div(us, 1000), 1)
+      end
+
+    t0 = :erlang.monotonic_time(:microsecond)
+
+    # Phase 1: spawn all children synchronously. We keep the pid even for
+    # named children so timeout cleanup doesn't depend on the registry (and
+    # works for anonymous children too).
+    spawned =
+      shards
+      |> Enum.with_index()
+      |> Enum.map(fn {shard, idx} -> spawn_child(handler_fn, source, shard, idx, name_prefix, init_fn) end)
+
+    # Phase 2: send msgs in parallel. Spawn failures short-circuit; live
+    # children go through Task.async_stream with a per-child budget.
+    rows =
+      spawned
+      |> Task.async_stream(
+        fn
+          {:spawned, shard, idx, agent_ref, _pid} ->
+            send_to_shard(shard, idx, agent_ref, msg)
+
+          {:spawn_error, shard, idx, agent_ref, reason} ->
+            %{shard: shard, idx: idx, status: :crashed, value: nil,
+              agent: agent_ref, pid: nil, error: inspect(reason)}
+        end,
+        max_concurrency: max_conc,
+        timeout: task_timeout,
+        on_timeout: :kill_task,
+        ordered: true
+      )
+      |> Enum.zip(spawned)
+      |> Enum.map(fn
+        {{:ok, row}, _} ->
+          row
+
+        {{:exit, :timeout}, {:spawned, shard, idx, agent_ref, pid}} ->
+          # Task was killed; the agent is still alive and orphaned. Kill it
+          # so it doesn't leak, regardless of :cleanup (we never return a
+          # live child that timed out).
+          kill_pid(pid)
+          %{shard: shard, idx: idx, status: :timeout, value: nil,
+            agent: agent_ref, pid: pid, error: "budget exceeded"}
+
+        {{:exit, reason}, {:spawned, shard, idx, agent_ref, pid}} ->
+          kill_pid(pid)
+          %{shard: shard, idx: idx, status: :crashed, value: nil,
+            agent: agent_ref, pid: pid, error: inspect(reason)}
+
+        {{:exit, reason}, {:spawn_error, shard, idx, agent_ref, _}} ->
+          %{shard: shard, idx: idx, status: :crashed, value: nil,
+            agent: agent_ref, pid: nil, error: inspect(reason)}
+      end)
+
+    elapsed = :erlang.monotonic_time(:microsecond) - t0
+
+    Enum.each(rows, fn row ->
+      cond do
+        cleanup == :always -> cleanup_child(row)
+        cleanup == :on_ok and row.status == :ok -> cleanup_child(row)
+        # For :never / :on_ok+failure we already killed timed-out pids above;
+        # fall through and leave live children alive for inspection.
+        true -> :ok
+      end
+    end)
+
+    if record_attempts? and is_atom(parent) and not is_nil(parent) do
+      Enum.each(rows, fn row ->
+        if row.status in [:crashed, :timeout] do
+          Memory.record_attempt(parent, %{
+            shard: row.shard,
+            error: Map.get(row, :error, "unknown"),
+            source: source,
+            fanout_id: run_id,
+            status: row.status
+          })
+        end
+      end)
+    end
+
+    %{
+      results: rows,
+      reduced: reduce_fn.(rows),
+      elapsed_us: elapsed,
+      survivors: Enum.count(rows, &(&1.status == :ok))
+    }
+  end
+
+  # --- Slice helpers ---------------------------------------------------------
+
+  defp apply_where(list, nil, _extract), do: list
+
+  defp apply_where(list, fun, extract) when is_function(fun, 1) do
+    Enum.filter(list, fn item -> safe_pred(fun, extract.(item)) end)
+  end
+
+  defp apply_where(list, value, extract) do
+    Enum.filter(list, fn item -> extract.(item) == value end)
+  end
+
+  defp filter_by(list, opts, key, pred) do
+    case Keyword.get(opts, key) do
+      nil -> list
+      v -> Enum.filter(list, fn item -> pred.(item, v) end)
+    end
+  end
+
+  defp maybe_filter(list, nil, _pred), do: list
+  defp maybe_filter(list, _value, pred), do: Enum.filter(list, pred)
+
+  defp safe_pred(fun, arg) do
+    try do
+      !!fun.(arg)
+    rescue
+      _ -> false
+    catch
+      _, _ -> false
+    end
+  end
+
+  # --- Fanout helpers --------------------------------------------------------
+
+  defp compile_or_pass(fun) when is_function(fun, 2), do: fun
+
+  defp compile_or_pass(code) when is_binary(code) do
+    form = apply(:clj_reader, :read, [code])
+    {value, _env} = apply(:clj_compiler, :eval, [form])
+    value
+  end
+
+  defp spawn_child(handler_fn, source, shard, idx, name_prefix, init_fn) do
+    initial_state = init_fn.(shard)
+    name = if name_prefix, do: String.to_atom("#{name_prefix}_#{idx}"), else: nil
+
+    spawn_opts = [source: source] ++ if name, do: [name: name], else: []
+    agent_ref = name
+
+    case AgentServer.spawn_agent(handler_fn, initial_state, spawn_opts) do
+      {:ok, pid} ->
+        {:spawned, shard, idx, agent_ref || pid, pid}
+
+      {:error, reason} ->
+        {:spawn_error, shard, idx, agent_ref, reason}
+    end
+  end
+
+  defp send_to_shard(shard, idx, agent_ref, msg) do
+    case AgentServer.send_msg(agent_ref, msg) do
+      {:ok, new_state} ->
+        %{shard: shard, idx: idx, status: :ok, value: new_state,
+          agent: agent_ref, pid: pid_of(agent_ref)}
+
+      {:crashed, crash} ->
+        %{shard: shard, idx: idx, status: :crashed, value: nil,
+          agent: agent_ref, pid: pid_of(agent_ref),
+          error: Map.get(crash, :error, "unknown")}
+    end
+  end
+
+  defp pid_of(pid) when is_pid(pid), do: pid
+  defp pid_of(name) when is_atom(name) do
+    case Mixtape.Registry.lookup(name) do
+      {:ok, pid} -> pid
+      :error -> nil
+    end
+  end
+
+  defp cleanup_child(%{pid: pid, agent: agent}) do
+    if is_pid(pid) and Process.alive?(pid) do
+      DynamicSupervisor.terminate_child(Mixtape.AgentSupervisor, pid)
+    end
+
+    if is_atom(agent) and not is_nil(agent), do: Mixtape.Registry.unregister(agent)
+    :ok
+  end
+
+  defp kill_pid(pid) when is_pid(pid) do
+    if Process.alive?(pid), do: DynamicSupervisor.terminate_child(Mixtape.AgentSupervisor, pid)
+    :ok
+  end
+  defp kill_pid(_), do: :ok
+
   # --- Shape classification ---
 
   defp classify_shape(msg) when is_tuple(msg) do

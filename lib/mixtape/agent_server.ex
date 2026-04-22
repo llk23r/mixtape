@@ -381,7 +381,7 @@ defmodule Mixtape.AgentServer do
 
   defp try_handle(handler_fn, msg, state, version) do
     try do
-      result = handler_fn.(msg, state)
+      result = handler_fn.(msg, state) |> Mixtape.Bridge.to_elixir()
       {:ok, result, nil}
     rescue
       e ->

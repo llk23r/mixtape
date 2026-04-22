@@ -37,6 +37,14 @@ defmodule Mixtape.Registry do
   end
 
   @doc """
+  List all registered agents as `[{name, pid}, ...]`.
+  """
+  def list_all do
+    start()
+    :ets.tab2list(@table)
+  end
+
+  @doc """
   Reverse lookup — find name for a PID. Returns nil if unregistered.
   """
   def name_for(pid) when is_pid(pid) do

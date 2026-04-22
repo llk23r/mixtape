@@ -8,14 +8,15 @@
   (erlang/put :_trace_bindings []))
 
 (defn capture!
-  "Record a binding name+value. Returns value unchanged (transparent)."
+  "Record a binding name+value with step number. Returns value unchanged."
   [name value]
-  (let [bindings (or (erlang/get :_trace_bindings) [])]
-    (erlang/put :_trace_bindings (conj bindings #erl[name value])))
+  (let [bindings (or (erlang/get :_trace_bindings) [])
+        step (count bindings)]
+    (erlang/put :_trace_bindings (conj bindings #erl[name value step])))
   value)
 
 (defn get-trace!
-  "Harvest and clear the trace buffer. Returns list of #erl[name value]."
+  "Harvest and clear the trace buffer. Returns list of #erl[name value step]."
   []
   (let [bindings (or (erlang/get :_trace_bindings) [])]
     (erlang/erase :_trace_bindings)
@@ -24,7 +25,7 @@
 ;; --- AST instrumentation ---
 
 (defn- instrument-bindings
-  "Transform let bindings: [name expr ...] → [name (capture! :name expr) ...]"
+  "Transform let bindings: [name expr ...] -> [name (capture! :name expr) ...]"
   [bindings-vec]
   (vec (mapcat
         (fn [[sym expr]]
@@ -34,7 +35,7 @@
         (partition 2 bindings-vec))))
 
 (defn- instrument-body
-  "Walk a form tree, wrapping let binding values with capture!."
+  "Walk a form tree, wrapping let/case/if binding values with capture!."
   [form]
   (cond
     ;; let form — instrument bindings, recurse body
@@ -46,17 +47,47 @@
           new-body (map instrument-body body)]
       (apply list 'let new-bindings new-body))
 
-    ;; fn form — recurse into body, skip params
+    ;; fn form — capture params, recurse into body, capture result
     (and (list? form) (= (first form) 'fn))
     (let [items (vec form)
           params (get items 1)
           body (subvec items 2)
+          ;; Generate capture expressions for each param
+          param-captures (map (fn [p] (list 'mixtape.trace/capture!
+                                            (keyword (name p)) p))
+                              params)
           new-body (map instrument-body body)
           ;; Wrap the last expression with :result capture
           all-but-last (butlast new-body)
           last-expr (last new-body)
           traced-last (list 'mixtape.trace/capture! :result last-expr)]
-      (apply list 'fn params (concat all-but-last [traced-last])))
+      (apply list 'fn params (concat param-captures all-but-last [traced-last])))
+
+    ;; case form — capture dispatch value, recurse into branch bodies
+    (and (list? form) (= (first form) 'case))
+    (let [test-expr (second form)
+          clauses (drop 2 form)
+          traced-test (list 'mixtape.trace/capture! :case-dispatch test-expr)
+          n (count clauses)
+          has-default (odd? n)
+          paired (if has-default (butlast clauses) clauses)
+          new-pairs (mapcat (fn [[v body]] [v (instrument-body body)])
+                            (partition 2 paired))
+          all-clauses (if has-default
+                        (concat new-pairs [(instrument-body (last clauses))])
+                        new-pairs)]
+      (apply list 'case traced-test all-clauses))
+
+    ;; if form — capture test value, recurse into branches
+    (and (list? form) (= (first form) 'if))
+    (let [test-expr (second form)
+          then-expr (nth form 2)
+          has-else (> (count form) 3)
+          else-expr (when has-else (nth form 3))
+          traced-test (list 'mixtape.trace/capture! :if-test test-expr)]
+      (if has-else
+        (list 'if traced-test (instrument-body then-expr) (instrument-body else-expr))
+        (list 'if traced-test (instrument-body then-expr))))
 
     ;; Other list — recurse into children
     (list? form)

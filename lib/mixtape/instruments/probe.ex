@@ -40,7 +40,7 @@ defmodule Mixtape.Instruments.Probe do
 
   @doc "Start sampling an agent. Options: `:interval_ms` (default 1000)."
   def track(agent, opts \\ []) do
-    GenServer.call(__MODULE__, {:track, agent, opts})
+    GenServer.call(__MODULE__, {:track, agent, normalize_opts(opts)})
   end
 
   @doc "Stop sampling an agent."
@@ -195,6 +195,16 @@ defmodule Mixtape.Instruments.Probe do
   def handle_info(_msg, state), do: {:noreply, state}
 
   # --- Private ---
+
+  # Clojerl `#erl[#erl[:k v] ...]` arrives as a tuple-of-tuples rather than
+  # a keyword list. Normalize at the public boundary so internals can assume
+  # standard keyword-list opts.
+  defp normalize_opts(opts) when is_list(opts), do: opts
+  defp normalize_opts(opts) when is_tuple(opts), do: Tuple.to_list(opts) |> Enum.map(&normalize_opt/1)
+  defp normalize_opts(_), do: []
+
+  defp normalize_opt(t) when is_tuple(t) and tuple_size(t) == 2, do: {elem(t, 0), elem(t, 1)}
+  defp normalize_opt(other), do: other
 
   defp sample(_agent, pid) do
     info = Process.info(pid, [

@@ -20,6 +20,11 @@ defmodule Mixtape.MixProject do
   end
 
   defp deps do
-    []
+    [
+      {:plug, "~> 1.16"},
+      {:bandit, "~> 1.6"},
+      {:jason, "~> 1.4"},
+      {:corsica, "~> 2.1"}
+    ]
   end
 end
