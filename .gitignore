@@ -1,0 +1,7 @@
+/_build/
+/deps/
+/_clojerl/
+/Mnesia.*/
+/.mixtape/
+*.beam
+erl_crash.dump

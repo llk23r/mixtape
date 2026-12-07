@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""bin/guards [mix test args]: run the guard suite under a time and memory limit.
+
+Every guard is bounded, but a mutant or a bug can still loop or grow without end.
+This kills the whole process group (the test VM and any system it started with
+`mx up`) past MX_GUARD_SECONDS (default 600) or MX_GUARD_MB of resident memory
+(default 3072). Exit 124 on a time kill, 125 on a memory kill.
+"""
+import os, signal, subprocess, sys, time
+
+def group_rss_mb(pgid):
+    out = subprocess.run(["ps", "-A", "-o", "pgid=,rss="], capture_output=True, text=True).stdout
+    kb = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == str(pgid):
+            kb += int(parts[1])
+    return kb / 1024
+
+def main():
+    secs = float(os.environ.get("MX_GUARD_SECONDS", 600)); maxmb = float(os.environ.get("MX_GUARD_MB", 3072))
+    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    cmd = ["mix", "test"] + sys.argv[1:]
+    p = subprocess.Popen(cmd, start_new_session=True)
+    start = time.time()
+    while True:
+        try:
+            code = p.wait(timeout=0.5)
+            return code
+        except subprocess.TimeoutExpired:
+            pass
+        why = None
+        if time.time() - start > secs:
+            why, code = f"over {secs:.0f} s", 124
+        elif group_rss_mb(p.pid) > maxmb:
+            why, code = f"over {maxmb:.0f} MB", 125
+        if why:
+            sys.stderr.write(f"wd: killed {' '.join(cmd)[:80]}: {why}\n")
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+            return code
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,133 @@
+#!/bin/sh
+# mx: sugar over one socket and some files. Nothing here that nc, tail and jq cannot do.
+# The system lives in the directory $MX_ROOT (default .mixtape).
+#
+# Run it
+#   mx up | down                                 start the system in the background | stop it
+#   mx spawn <cell> <program file> ['<limits>']  create a Cell running that program (.ex computes, #! runs outside)
+#   mx wire <from> <output> <to> <input> [cap] [--delay ms]
+#                                                bind one Cell's output to a Cell's input. With --delay each line is read
+#                                                that much later: wire a Cell to itself this way and it can wake itself
+#   mx inlet <cell> <input>                      an input the outside world writes with `mx send`
+#   mx tap <cell> <output>                       an output written to a plain log
+#   mx follow <log> <cell> <input>               make any log an input of a Cell, read at its own pace: <log> is
+#                                                events (every Cell's), <cell>:steps | :events | :ctl | :out/<name> | :in/<name>
+#   mx send <cell> <input> '<json body>'         write one line to an inlet; answers once the line is safe from a crash
+#   mx apply <layout file>                       make the system match a layout: a file of spawn, inlet, tap, follow and wire lines,
+#                                                as you would type them. What is missing is made; a Cell whose program file changed
+#                                                gets the new program while it runs, its state kept. Nothing is ever removed.
+#   mx plan <layout file>                        the commands apply would run, and nothing else (exit 2 if something cannot be done)
+#
+# Look at it
+#   mx ls                                        every Cell
+#   mx map                                       what is wired to what, and where `mx send` can write
+#   mx top                                       find where: steps, failures, cost, trend, deaths, backlog per Cell
+#   mx steps|events|ctl <cell> [lines]           the last lines of a Cell's logs (a step's number is its "n")
+#   mx trace <id>                                follow one line through every Cell (mx send prints the id)
+#   mx state <cell> [step]                       a Cell's state, now or after a step
+#   mx why <cell> <step>                         see why: the values inside one recorded step
+#   mx why <cell> <step> <function> [text]       the same, for the calls of one function (given an argument with that text)
+#   mx audit <cell>                              did every line go through at most once? (exit 2 if not)
+#
+# Change it
+#   mx try <cell> <program file | hash> [step]   would this program be safe to swap in? compares it with the record (exit 2 if not)
+#   mx whatif <cell> <program file | -> '<json>' what would it do with this line, given the state now? (- is the current program)
+#   mx retry <cell> failed [since step]          take the input of every failed step again, as new steps (each input succeeds once)
+#   mx retry <cell> <step> [step | from-to ...]  the same, for chosen steps
+#   mx exec <cell> <program file | hash>         swap a Cell's program while it runs; its state carries over
+#   mx exec <cell> <file | hash> --rebuild       the same, but the new program builds its own state from the whole history
+#   mx gen <program file>                        store a program, print its hash
+#   mx limits <cell> '<limits>'                  change a Cell's limits; it is started again to take them
+#   mx kill <cell>                               kill a Cell (it recovers from its logs)
+#   mx n <cell> | mx sync | mx raw '<json>'      steps done | make everything so far safe from a crash | any request to the door
+
+ROOT="${MX_ROOT:-.mixtape}"
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+ask() { printf '%s\n' "$1" | nc -U "$(cat "$ROOT/door" 2>/dev/null)" 2>/dev/null || { echo '{"error":"the system is not up: run mx up"}'; return 1; }; }
+alive() { [ -S "$(cat "$ROOT/door" 2>/dev/null)" ] && printf '{"op":"sync"}\n' | nc -U "$(cat "$ROOT/door")" >/dev/null 2>&1; }
+need() { [ "$1" -ge "$2" ] || { echo "usage: mx $3"; exit 64; }; }
+tool() { R="$(abs "$ROOT")"; code="$1"; shift; (cd "$HERE" && mix run --no-start -e "$code" "$R" "$@"); }
+log() { f="$ROOT/cells$2/$1.log"; [ -d "$ROOT/cells$2" ] || { echo "no Cell $2 (mx ls lists them)"; exit 1; }; [ -s "$f" ] && tail -n "${3:-20}" "$f" || echo "nothing in $2's $1 log yet"; }
+store() { ask "{\"op\":\"gen\",\"file\":\"$(abs "$1")\"}" | sed -n 's/.*"ok":"\([0-9a-f]*\)".*/\1/p'; }
+
+cmd="$1"; argc=$#
+case "$cmd" in
+  up)     mkdir -p "$ROOT"; R="$(abs "$ROOT")"
+          alive && { echo "already up: $R"; exit 0; }
+          rm -f "$R/door"
+          # Every stream of the background system is redirected, so a caller that waits
+          # for this command's output to close (most agent harnesses do) is not held open.
+          (cd "$HERE" && exec nohup mix run --no-halt -e 'Application.put_env(:mixtape, :exit_on_halt, true); {:ok, _} = Mixtape.boot(hd(System.argv()))' "$R") > "$R/node.log" 2>&1 < /dev/null &
+          echo $! > "$R/pid"
+          for _ in $(seq 150); do alive && break; sleep 0.1; done
+          alive && echo "up: $R" || { echo "did not come up, see $R/node.log"; exit 1; } ;;
+  down)   ask '{"op":"halt"}' >/dev/null || exit 0
+          pid=$(cat "$ROOT/pid" 2>/dev/null)
+          for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+          kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+          rm -f "$ROOT/pid"; echo "down" ;;
+  spawn)  need $argc 3 "spawn <cell> <program file> ['<limits json>']"
+          H=$(store "$3"); [ -n "$H" ] || { echo "{\"error\":\"could not store $3\"}"; exit 1; }
+          LIMITS="$4"; [ -n "$LIMITS" ] || LIMITS='{}'
+          ask "{\"op\":\"spawn\",\"cell\":\"$2\",\"gen\":\"$H\",\"limits\":$LIMITS}" ;;
+  wire)   need $argc 5 "wire <from> <output> <to> <input> [cap] [--delay ms]"
+          W="\"from\":\"$2\",\"out\":\"$3\",\"to\":\"$4\",\"in\":\"$5\""; shift 5; CAP=1024; DELAY=null
+          while [ $# -gt 0 ]; do case "$1" in --delay) DELAY="$2"; shift 2 ;; *) CAP="$1"; shift ;; esac; done
+          ask "{\"op\":\"wire\",$W,\"cap\":$CAP,\"delay\":$DELAY}" ;;
+  inlet)  need $argc 3 "inlet <cell> <input>"; ask "{\"op\":\"inlet\",\"to\":\"$2\",\"in\":\"$3\"}" ;;
+  tap)    need $argc 3 "tap <cell> <output>"; ask "{\"op\":\"tap\",\"from\":\"$2\",\"out\":\"$3\"}" ;;
+  follow) need $argc 4 "follow <log> <cell> <input>   (<log>: events | <cell>:steps | <cell>:events | <cell>:out/<name>)"
+          ask "{\"op\":\"follow\",\"log\":\"$2\",\"to\":\"$3\",\"in\":\"$4\"}" ;;
+  send)   need $argc 4 "send <cell> <input> '<json body>'   (mx map shows the inputs you can write)"
+          ask "{\"op\":\"send\",\"to\":\"$2\",\"in\":\"$3\",\"body\":$4,\"sync\":true}" ;;
+  n)      need $argc 2 "n <cell>"; ask "{\"op\":\"n\",\"cell\":\"$2\"}" ;;
+  ls)     (cd "$ROOT/cells" 2>/dev/null && find . -name gen | sed 's|^\.||; s|/gen$||' | sort) ;;
+  steps|events|ctl) need $argc 2 "$cmd <cell> [how many lines]"; log "$cmd" "$2" "$3" ;;
+  exec)   need $argc 3 "exec <cell> <program file | hash>"
+          H="$3"; [ -f "$3" ] && { H=$(store "$3"); [ -n "$H" ] || { echo "{\"error\":\"could not store $3\"}"; exit 1; }; }
+          RB=""; [ "$4" = "--rebuild" ] && RB=",\"rebuild\":true"
+          ask "{\"op\":\"ctl\",\"cell\":\"$2\",\"cmd\":{\"op\":\"exec\",\"gen\":\"$H\"$RB}}" | sed "s/^{\"ok\":true}$/{\"ok\":true,\"gen\":\"$H\"}/" ;;
+  limits) need $argc 3 "limits <cell> '<limits json>'"; ask "{\"op\":\"ctl\",\"cell\":\"$2\",\"cmd\":{\"op\":\"limits\",\"set\":$3}}" ;;
+  plan)   need $argc 2 "plan <layout file>"; [ -f "$2" ] || { echo "no layout file $2"; exit 64; }
+          tool '[r, f] = System.argv(); if Mixtape.Layout.print_plan(r, f) != :ok, do: System.halt(2)' "$(abs "$2")" ;;
+  apply)  need $argc 2 "apply <layout file>"; [ -f "$2" ] || { echo "no layout file $2"; exit 64; }
+          # Program paths in the plan are whole paths, so the commands run from anywhere.
+          todo=$("$0" plan "$2"); code=$?; n=0
+          [ -n "$todo" ] && printf '%s\n' "$todo" > "$ROOT/.plan" && while IFS= read -r line; do
+            said=$(eval "\"$0\" $line"); n=$((n + 1))
+            case "$said" in *'"error"'*) echo "$line: $said"; code=1 ;; *) echo "$line" ;; esac
+          done < "$ROOT/.plan"
+          rm -f "$ROOT/.plan"; [ "$n" = 0 ] && [ "$code" = 0 ] && echo "nothing to do: the system matches $2"
+          exit $code ;;
+  kill)   need $argc 2 "kill <cell>"; ask "{\"op\":\"ctl\",\"cell\":\"$2\",\"cmd\":{\"op\":\"kill\"}}" ;;
+  gen)    need $argc 2 "gen <program file>"; ask "{\"op\":\"gen\",\"file\":\"$(abs "$2")\"}" ;;
+  raw)    need $argc 2 "raw '<json>'"; ask "$2" ;;
+  sync)   ask '{"op":"sync"}' ;;
+  top)    tool 'Mixtape.Tools.print_top(hd(System.argv()))' ;;
+  map)    tool 'Mixtape.Tools.print_map(hd(System.argv()))' ;;
+  state)  need $argc 2 "state <cell> [step]"
+          tool '[r, c | n] = System.argv(); Mixtape.Tools.print_state(r, c, List.first(Enum.map(n, &String.to_integer/1)))' "$2" $3 ;;
+  why)    need $argc 3 "why <cell> <step> [function] [text]   (mx steps <cell> shows step numbers as \"n\")"
+          shift; tool '[r, c, n | about] = System.argv(); Mixtape.Why.print(r, c, String.to_integer(n), case about do [] -> nil; [f | t] -> {f, List.first(t)} end)' "$@" ;;
+  try)    need $argc 3 "try <cell> <program file | hash> [swap step]"
+          P="$3"; [ -f "$3" ] && P="$(abs "$3")"
+          tool '[r, c, f | at] = System.argv(); if Mixtape.Tools.print_try(r, c, if(File.exists?(f), do: File.read!(f), else: f), Enum.map(at, &{:swap_at, String.to_integer(&1)})) == :not_safe, do: System.halt(2)' "$2" "$P" $4 ;;
+  audit)  need $argc 2 "audit <cell>"
+          tool '[r, c] = System.argv(); if Mixtape.Tools.print_audit(r, c) != :ok, do: System.halt(2)' "$2" ;;
+  whatif) need $argc 4 "whatif <cell> <program file | -> '<json body>' [input]"
+          P="$3"; [ -f "$3" ] && P="$(abs "$3")"
+          tool '[r, c, f, body | wire] = System.argv(); Mixtape.Tools.print_whatif(r, c, cond do f == "-" -> nil; File.exists?(f) -> File.read!(f); true -> f end, JSON.decode!(body), List.first(wire))' "$2" "$P" "$4" $5 ;;
+  trace)  need $argc 2 "trace <id>   (mx send prints the id of the line it wrote)"
+          tool '[r, id] = System.argv(); Mixtape.Tools.print_trace(r, id)' "$2" ;;
+  retry)  need $argc 3 "retry <cell> failed [since step] | <step> [step | from-to ...]"
+          if [ "$3" = failed ]; then
+            CMD="{\"op\":\"retry\",\"failed_since\":${4:-0}}"
+          else
+            cell="$2"; shift 2; S=""
+            for a in "$@"; do case "$a" in *-*) S="$S $(seq "${a%-*}" "${a#*-}" | tr '\n' ' ')" ;; *) S="$S $a" ;; esac; done
+            CMD="{\"op\":\"retry\",\"steps\":[$(echo $S | tr ' ' ',')]}"; set -- x "$cell"
+          fi
+          ask "{\"op\":\"ctl\",\"cell\":\"$2\",\"cmd\":$CMD}" ;;
+  *)      awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0" ;;
+esac

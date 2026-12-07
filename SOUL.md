@@ -1,0 +1,93 @@
+# Mixtape v2: why it is built this way
+
+This page is normative for anyone changing Mixtape. Read it before changing anything. To use Mixtape, read `README.md` instead.
+
+## The tenet
+
+> Ask yourself if "unix" was going to be built solely for this problem, how would it be built and build this accordingly, with fundamental primitives done right. Solid primitives and associations between the primitives allowing for the complexity to emerge, rather than aiming for the complexity patches from the get go without primitives.
+>
+> Most solutions to most problems are asking, how can you arrange the primitives such that the solution presents itself.
+
+The problem: software in production should be contained, measured, watched and repairable from its first line, with no extra tools.
+
+## Four things exist
+
+| Mixtape | Unix | What it is |
+| --- | --- | --- |
+| **Cell** | process | A name, a state, a program, and wires. The program only computes: `step(state, body, ctx) -> {state, [{output, body}]}` |
+| **Log** | file | An append-only file of lines, one JSON object per line. One writer, many readers. Everything that persists is a Log |
+| **Wire** | pipe, file descriptor | One Cell's named output bound to one Cell's named input, with a cap. A Cell can write only to what it was wired to. A Cell can also follow any log as an input (`tail -f`): read-only, at its own pace, holding nobody back. A wire can hold each line back for a set time, and that is the only clock: a Cell that must act later writes a line on a delayed wire to itself. The line carries the recorded time of the step that wrote it, so the wait survives a kill and a full stop |
+| **Name** | path | Every Cell is a directory. Everything about it is a file in that directory |
+
+A program is a file too, named by the hash of its text. There are two kinds:
+
+- **A program that computes** (`gen/<hash>.ex`). The same inputs always give the same outputs, so it can be replayed.
+- **An outside program** (`gen/<hash>.cmd`, any script starting with `#!`). It is how a Cell touches the world: a window, a screenshot, a network call. The kernel runs it once per request and writes its answer on the Cell's `reply` wire. With the limit `"stay": true` it is started once and kept, as a filter on a pipe: one request a line in, one answer a line out. It is for a program that is slow to start or holds something open, and it never outlives its Cell.
+
+A file an outside program made is named the same way, by the hash of its content (`kept/<hash>`). Bytes stay out of the lines and the name travels on the wires. Reading one is still computing, because a name can only ever mean the same bytes, and that is checked at each read. Holding the name is the capability to read it.
+
+What an outside program is set up with is the limit `env`: its parent gives it, as it gives the other limits, and it is on the record in `ctl.log`.
+
+## The laws
+
+1. **A Cell only computes.** Whatever it wants done leaves as a line on a wire.
+2. **The record comes before the outputs.** Each step writes its record, then its outputs. No output exists without the record of the step that made it. This one ordering makes a Cell safe to kill at any instant: a new process loads the last checkpoint, re-runs the recorded steps in recorded order, and writes any outputs that are missing.
+   The disk keeps the same promise when the whole VM dies. Every line gets a number in the order lines were written anywhere, and each flush writes a consistent cut: every log up to its last line at or before one number, then the file `cut`, which names how far each log goes. At boot every log is brought back to the last cut, so the files never hold a line without the lines it came from.
+3. **The records are the order.** State is the fold of the program over the step records. Nothing else decides order.
+4. **Measuring is not optional.** Every step record carries what the step cost. There is no instrumentation to add.
+5. **Capability is possession.** A Cell reaches only what its parent wired to it. It cannot change its own limits, wires or program.
+6. **Control is a line in a log.** Every command is written to the Cell's `ctl.log` before it takes effect.
+7. **Stopping is killing.** There is no graceful path, because none is needed.
+8. **The edge always answers.** Every request to an outside program gets exactly one reply, carrying the request: its result, its failure, or "no answer in time". The world cannot be replayed, so an answered request is never run again; one whose answer was lost is asked again under the same id.
+9. **Mechanism, not policy.** The kernel runs, records, limits and kills. Deciding what to do about a failure belongs to ordinary Cells and tools that read the logs.
+
+## Choosing what to do next
+
+The whole is this journey: an agent builds a real app on Mixtape, runs it, and when something is slow or broken, finds where, sees why, fixes it while it runs, and proves the fix.
+
+The real app is **ujl-manager** (not public yet), which keeps a product's journey screenshots true. Mixtape counts as successful only if ujl-manager gets built on it. So a gap found there is fixed here, guarded here, and then used there. Six so far: the clock (waiting for a screen, and watching), the program that stays (every look at an app was starting a process: 129 ms a look, 24 ms once it stayed), applying a layout (changing the app's programs meant building its engine again and losing its record), kept files (a Cell could not look at a screenshot, so judging pictures lived in outside programs) a driver's `env` (project paths were being written into the scripts), and a `why` for programs that do real work (the Cell that reads a 255-state journey made it print 2 million lines; it now shows each function's first calls, counts the rest, and can be asked about one).
+
+- A product is as good as the weakest step a real user must cross. Quality multiplies: a zero anywhere is a zero overall, and polish elsewhere adds nothing.
+- Before each piece of work, look at the whole journey, name its weakest link, and pick the task that lifts it most per hour and token. If you cannot tell, run the cheapest test that would tell you.
+- Make a thin path work end to end before deepening any part. Give full care to whatever that path rests on.
+- Set a budget and a finish line before going deep. When the budget is spent, or the link is no longer the weakest, come back up and choose again, whatever you have already spent.
+- Skip anything the journey survives without, and nothing the user must cross.
+
+## Working on Mixtape
+
+`bin/guards` runs every guard under a time and memory limit (about 30 s). Each guard ships with a mutant that makes it fail; when you add a guard, check that it can fail.
+
+## What is not a primitive
+
+`top`, `why`, replay, `try`, shadow, bisect, alerts, rollback, supervision, applying a layout (`mx apply`: it reads the files, works out which ordinary commands would make the system match a layout file, and runs them). Alerts and self-repair are built this way: `examples/ops/health.ex` is an ordinary Cell that follows the system's events and other Cells' steps; `examples/ops/repair.ex` follows the same events and acts through `examples/ops/ctl.sh`, an outside program that uses the door. Neither needed a line of kernel code beyond letting a Cell follow a log. Each is an arrangement: a fold over logs, or a Cell wired to another Cell's logs. If one of them needs new kernel machinery, the primitives are wrong. Fix the primitives.
+
+## A Cell on disk
+
+```
+cells/shop/totals/
+  gen          hash of its current program
+  limits       time_ms, heap_mb, attempts, ckpt, chaos, stay, env
+  wires        named inputs and outputs, and the log behind each
+  state.N      checkpoint after step N
+  steps.log    one line per step: input, program, cost, outputs
+  events.log   deaths, recoveries, failed steps, program swaps
+  ctl.log      every command it was given
+  in/NAME.log  input NAME: every line it was sent
+  files/       what an outside program made (screenshots, downloads)
+```
+
+## Using it
+
+`README.md` is the page for whoever runs a system built on Mixtape: writing a program, swapping one, and every `mx` command. This page is for whoever changes Mixtape itself.
+
+## Known gaps
+
+- **A power cut is not covered, only a crash of the VM.** Files are written without fsync, so what the OS had not yet put on disk can go. Crash safety is guarded by killing the VM with `kill -9` under load (`test/plug_test.exs`); a power cut needs an fsync of each file before the cut is committed.
+- **A line accepted in the last flush (about 20 ms) can be lost in a crash.** `mx send` waits until its line is safe; a client of the door passes `"sync": true`, or sends `sync` after a batch.
+- **After a crash, recovery may start further back than it needs to.** Three checkpoints are kept; if the disk is more than three behind, recovery starts from an older one. Still exact, only slower.
+- **Repeatability is checked, not proven.** Steps are run twice now and then, and recovery compares each line it rewrites, so a program that reads the clock or draws random numbers is caught. Not caught: a program whose result depends on something that only changes across a restart of the VM (the order of a map with atom keys can, P9). A compile-time allowlist of pure functions would close it; it is not built.
+- **One delay per wire.** The delay is set when the wire is made, and cannot be changed after. A Cell that needs two different waits has two wires, or counts rounds of one.
+- **After a crash of the VM, an outside program can be left running.** A killed Cell's program is ended; a dead VM's is not.
+- **A step costs about 30 to 55 microseconds** on a busy Mac, measured; the program's own share was 0.5. Most of it is JSON and the checkpoint file. Fine for most work, slow for a hot path.
+- **Old lines of a big log are read by scanning the file from its start.** It needs a line index.
+- **Logs and kept files only grow.** Trimming old segments, and dropping files no line names any more, are not built.
