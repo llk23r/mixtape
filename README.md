@@ -174,3 +174,7 @@ At the root: `gen/` holds every program, `kept/` every kept file, `cut` says how
 In `mx top`, RED is reductions per step: the VM's unit of work, about one function call. Unlike wall time it does not move with machine load, so it is the number to compare.
 
 Writes go through one door: a Unix socket (its path is in the file `door`) that takes one line of JSON and answers with one. `mx raw '<json>'` sends any request. The ops: `gen`, `spawn`, `wire`, `inlet`, `tap`, `send`, `ctl` (with `cmd`: `exec`, `kill`, `limits`), `n`, `sync`, `halt`.
+
+## License
+
+MIT, see `LICENSE`.
