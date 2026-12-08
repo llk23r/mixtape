@@ -103,7 +103,7 @@ defmodule Mixtape.Tools do
     fifth = div(length(red), 5)
     early = red |> Enum.drop(fifth) |> Enum.take(fifth) |> Enum.sort() |> pct(0.50)
     last = red |> Enum.take(-fifth) |> Enum.sort() |> pct(0.50)
-    if early > 0, do: Float.round(last / early, 1)
+    if early > 0 and last > 0, do: last / early
   end
 
   @doc "`top`, as text."
@@ -114,7 +114,7 @@ defmodule Mixtape.Tools do
       trend =
         cond do
           r.trend == nil -> "-"
-          r.trend >= 1.5 -> "x#{r.trend} slower"
+          r.trend >= 1.5 -> "x#{Float.round(r.trend, 1)} slower"
           r.trend <= 0.67 -> "x#{Float.round(1 / r.trend, 1)} faster"
           true -> "steady"
         end

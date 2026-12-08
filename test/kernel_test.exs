@@ -294,7 +294,27 @@ defmodule Mixtape.KernelTest do
     [row] = Mixtape.Tools.top(root)
     assert %{cell: "/shop/totals", steps: 400, since: 400, failed: 0, waiting: %{"orders" => 0}} = row
     assert row.trend > 2, "the slowdown shows as a trend without any digging: x#{row.trend}"
-    IO.puts("\n    try guard: 400 recorded steps, same outputs, reductions #{good.fresh.recorded.reductions} -> #{good.fresh.candidate.reductions}; top trend x#{row.trend}")
+    IO.puts("\n    try guard: 400 recorded steps, same outputs, reductions #{good.fresh.recorded.reductions} -> #{good.fresh.candidate.reductions}; top trend x#{Float.round(row.trend, 1)}")
+  end
+
+  test "top: a Cell that has become hundreds of times faster is shown as faster, and the rest of the table with it" do
+    root = fresh_root("faster")
+    {:ok, _} = Mixtape.boot(root)
+
+    :ok =
+      Mixtape.spawn("/t/work", gen!(~S"""
+      def step(state, %{"size" => size}, _ctx), do: {state, [{"out", %{"sum" => Enum.reduce(1..size, 0, fn i, sum -> sum + rem(i, 7) end)}}]}
+      """))
+
+    :ok = Mixtape.inlet("/t/work", "in")
+    {:ok, _} = Mixtape.tap("/t/work", "out")
+    for i <- 1..100, do: send!("/t/work", "in", %{"size" => if(i <= 60, do: 100_000, else: 1)})
+    wait_until("100 steps", 20_000, fn -> Mixtape.n("/t/work") == 100 end)
+    Mixtape.halt()
+
+    said = ExUnit.CaptureIO.capture_io(fn -> Mixtape.Tools.print_top(root) end)
+    assert said =~ ~r/x\d{2,}\.\d faster/, said
+    assert said =~ "TREND:", "the table is printed to its end"
   end
 
   test "the outside world needs only a socket and a line of JSON" do
