@@ -175,6 +175,7 @@ TimeoutStopSec=60
 - **One system for one root.** A second one is refused. The lock is held by the running process, so a crash leaves nothing to clean up.
 - **Is it well?** `mx sync` exits with 0 when the system answers and what it has is safe on the disk. For the Cells, follow the events (see "Noticing").
 - **Set `keep_mb`** (above), and leave room on the disk for twice that for each Cell.
+- **A sender hears when it is too fast.** A send to an inlet that is at its cap is answered `{"error":":full"}` and was not taken: wait a little and send it again.
 - **Backups.** A snapshot of the disk, all of it at one moment, is a good backup at any time: starting from it is the same as starting after a power cut. A copy made file by file (`cp`, `rsync`) is only good while the system is down.
 - **The door is a file only its owner can write to**, and whoever can write to it can run programs. There is no network port. The files under the root are as readable as you make that directory.
 
