@@ -52,6 +52,18 @@ Everything written to disk goes through `Mixtape.Disk`, which has two kinds of w
 
 `test/power_test.exs` writes down every disk operation of a run and builds the disks a power cut could have left at many moments of it. A write that goes around `Mixtape.Disk` is a write that guard cannot see.
 
+## Another machine
+
+A machine can be lost with its disk. What is needed then is not a new idea: it is one more disk (`Mixtape.Copy`).
+
+- **A copy is given the same operations on the disk, in the same order, syncs included.** It begins as a snapshot. So at each moment it is a disk that a crash here could have left, and everything that makes a start after a crash exact makes going on with the copy exact. There is no second way to be right.
+- **Safe means safe on both.** What `sync` promises and what an outside program waits for is one point in the code (`Flusher.confirm`), and the copy is one more thing it waits for. A copy that cannot be reached is a disk that refuses.
+- **So a machine that is only cut off does no harm.** It cannot promise, take in or act without its copy, and the copy, once somebody goes on with it, never takes anything from it again. No vote is needed for that. Who decides to go on, and when, is policy: a person, or something outside that watches.
+- **The way there is a pipe**: a command with a standard input and output. Machines, keys and networks are `ssh`'s business.
+- **A backup is the same snapshot**, and nothing after it.
+
+What an outside program keeps in `files/` is not the system's and is not copied. What it handed over (`kept/`) is.
+
 ## Being a service
 
 - **The system is in one piece.** Its processes share what is in memory, so when one dies all start again from the disk, which is the same as a crash and is guarded as one. When that does not help the VM ends (`Mixtape.main`). Watching a process and starting it again is the service manager's job.
@@ -124,4 +136,5 @@ cells/shop/totals/
 - **An old line is read by scanning its file from the start.** A sealed file is 8 MB at most, so this no longer grows with the log.
 - **Every guard so far ran on macOS.** What differs on Linux is written for (`/proc` instead of `ps`, how `nc` hangs up) and has not been run there.
 - **A cut wire leaves a little behind.** Its entry in `wires` and its last file stay with the Cell for as long as the Cell is there: tens of bytes and up to one sealed file for each cut.
+- **One copy, and a person to go on with it.** There can be one copy at a time, and nothing here decides that the machine is dead. After going on with it there is no copy until one is set up again, from the start: kept files and sealed logs are sent again then.
 - **Programs in `gen/` are never dropped**, not even ones no Cell has run for years.

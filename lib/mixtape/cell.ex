@@ -473,7 +473,7 @@ defmodule Mixtape.Cell do
   # first. Otherwise a crash could take the request away after it was acted on, and give
   # its id, by which the other side tells a repeat, to another one. A line is made safe
   # together with every line it came from. Often it is already.
-  defp caused({:exec, _}, log, seq), do: if(Log.committed(log) < seq, do: until_safe())
+  defp caused({:exec, _}, log, seq), do: if(Log.committed(log) < seq or not Mixtape.Copy.here?(), do: until_safe())
   defp caused(_computes, _log, _seq), do: :ok
 
   # Replay, `why`, `try` and recovery all assume a program gives the same result for

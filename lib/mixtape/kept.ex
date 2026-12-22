@@ -12,7 +12,7 @@ defmodule Mixtape.Kept do
 
   @doc "At a boot: what a crash left half kept."
   def tidy(root) do
-    with {:ok, names} <- File.ls(Path.join(root, "kept")), do: for(name <- names, byte_size(name) != 64, do: File.rm(file(root, name)))
+    with {:ok, names} <- File.ls(Path.join(root, "kept")), do: for(name <- names, byte_size(name) != 64, do: Mixtape.Disk.rm(file(root, name)))
     :ok
   end
 
@@ -30,7 +30,7 @@ defmodule Mixtape.Kept do
       tmp = "#{file}.#{System.unique_integer([:positive])}"
       # On the disk before any line can name it.
       Mixtape.Disk.durable!(tmp, bytes)
-      File.chmod!(tmp, 0o444)
+      :ok = Mixtape.Disk.chmod(tmp, 0o444)
       :ok = Mixtape.Disk.rename(tmp, file)
       :ok = Mixtape.Disk.sync_dir(Path.dirname(file))
     end

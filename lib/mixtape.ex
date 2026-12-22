@@ -14,12 +14,18 @@ defmodule Mixtape do
     root = Path.expand(root)
     if ms = opts[:anchor_ms], do: :persistent_term.put(:mx_anchor_ms, ms), else: :persistent_term.erase(:mx_anchor_ms)
 
+    # A copy of another system is not started by mistake: the two would go on apart.
+    if why = Mixtape.Receive.standby(root), do: {:error, {:standby, why}}, else: boot_here(root, opts)
+  end
+
+  defp boot_here(root, opts) do
     children = [
       # First, before anything of the root is read.
       %{id: Mixtape.Lock, start: {Mixtape.Lock, :start_link, [root]}},
       %{id: Mixtape.Forget, start: {Mixtape.Forget, :start_link, [opts]}},
       %{id: K, start: {K, :start_link, [[root: root]]}},
       %{id: Flusher, start: {Flusher, :start_link, [opts]}},
+      %{id: Mixtape.Copy, start: {Mixtape.Copy, :start_link, [opts]}},
       Mixtape.Door.child_spec(root)
     ]
 
@@ -63,7 +69,7 @@ defmodule Mixtape do
   end
 
   defp say({:shutdown, {:failed_to_start_child, _, why}}), do: say(why)
-  defp say({kind, text}) when kind in [:already_running, :no_lock], do: text
+  defp say({kind, text}) when kind in [:already_running, :no_lock, :standby], do: text
   defp say({%{__exception__: true} = e, [_ | _] = stack}), do: Exception.format(:error, e, Enum.take(stack, 6))
   defp say(why), do: inspect(why, limit: 20)
 
@@ -125,6 +131,17 @@ defmodule Mixtape do
   is written to it, and what is on it is still read. The name can then be wired again.
   """
   def unwire(path, what), do: call({:unwire, path, what})
+
+  @doc """
+  Keep a copy of everything on another disk: `to` is a command that ends in `mx receive DIR`
+  (`Mixtape.Copy`). `nil` ends it.
+  """
+  def copy(to, wait \\ true)
+  def copy(nil, _), do: call({:copy, nil})
+  def copy(to, wait), do: call({:copy, to, wait})
+
+  @doc "A backup of the running system in a new directory. A system can be started on it."
+  def backup(to), do: Mixtape.Snapshot.backup(:persistent_term.get(:mx_root), to)
 
   @doc "Remove a Cell and its whole history. Refused while another Cell is wired to it."
   def rm(path), do: call({:rm, path})

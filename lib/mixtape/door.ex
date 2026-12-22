@@ -8,7 +8,7 @@ defmodule Mixtape.Door do
 
       echo '{"op":"send","to":"/shop/worker","in":"orders","body":{"sku":"a"}}' | nc -U "$(cat ROOT/door)"
 
-  Ops: gen (source | file), spawn, wire, inlet, tap, follow, unwire, rm, send, ctl, sync, n, halt.
+  Ops: gen (source | file), spawn, wire, inlet, tap, follow, unwire, rm, send, ctl, sync, copy, backup, n, halt.
   The socket's path is written to the file `door` under the root.
   """
 
@@ -23,7 +23,9 @@ defmodule Mixtape.Door do
         {:ok, listener} ->
           # Whoever can write to it can run programs here: its owner only.
           File.chmod!(sock, 0o600)
-          File.write!(Path.join(root, "door"), sock <> "\n")
+          # There with its content, or not there.
+          File.write!(Path.join(root, "door.new"), sock <> "\n")
+          File.rename!(Path.join(root, "door.new"), Path.join(root, "door"))
           accept(listener)
 
         {:error, why} ->
@@ -97,6 +99,10 @@ defmodule Mixtape.Door do
   defp run(%{"op" => "unwire", "cell" => cell, "what" => what}), do: Mixtape.unwire(cell, what)
   defp run(%{"op" => "rm", "cell" => cell}), do: Mixtape.rm(cell)
   defp run(%{"op" => "sync"}), do: Mixtape.sync()
+  defp run(%{"op" => "copy", "to" => to} = m) when is_binary(to), do: Mixtape.copy(to, m["wait"] != false)
+  defp run(%{"op" => "copy", "to" => nil}), do: Mixtape.copy(nil)
+  defp run(%{"op" => "copy"}), do: Mixtape.Copy.status()
+  defp run(%{"op" => "backup", "to" => to}), do: Mixtape.backup(to)
 
   # Stop the system. The answer goes out first; then every Cell is killed and the
   # logs are written. A system started by `mx up` also ends its VM.

@@ -27,7 +27,7 @@ defmodule Mixtape.Flusher do
   """
   use GenServer
 
-  alias Mixtape.{Disk, Log, Segments}
+  alias Mixtape.{Copy, Disk, Log, Segments}
 
   @flushed 2
   @evicted 3
@@ -52,6 +52,10 @@ defmodule Mixtape.Flusher do
 
   @doc "Why the disk cannot be written just now, or nil."
   def trouble, do: :persistent_term.get(:mx_trouble, nil)
+
+  @doc "The same in words."
+  def says({:copy, why}), do: "the copy cannot be reached (#{why})"
+  def says(why), do: "the disk cannot be written (#{why})"
 
   @doc "Read a journal: `fun.(path, first line's number, lines, acc)` for each log in each whole record of this cut."
   def replay(data, number, acc, fun) do
@@ -94,6 +98,8 @@ defmodule Mixtape.Flusher do
       # The journal being written: its number, and how long it is.
       number: Log.read_cut(root)["journal"] || 0,
       length: 0,
+      # In the journal, and not known to be in the copy's yet.
+      owed: [],
       # What each file holds, open or not: a log nobody has opened yet is never cut back to nothing.
       lines: Map.new(files, &{Path.relative_to(&1, root), Log.count(&1)}),
       bytes: Map.new(files, &{Path.relative_to(&1, root), size(&1)}),
@@ -145,7 +151,7 @@ defmodule Mixtape.Flusher do
     {:reply, :ok, %{st | lines: Map.filter(st.lines, fn {p, _} -> keep.(p) end), bytes: Map.filter(st.bytes, fn {p, _} -> keep.(p) end), dirty: MapSet.filter(st.dirty, keep)}}
   end
 
-  defp promise, do: if(why = trouble(), do: {:error, "the disk cannot be written (#{why}): nothing is lost, and it is tried again"}, else: :ok)
+  defp promise, do: if(why = trouble(), do: {:error, "#{says(why)}: nothing is lost, and it is tried again"}, else: :ok)
 
   defp flush(st) do
     g = :atomics.get(:persistent_term.get(:mx_g), 1)
@@ -162,8 +168,24 @@ defmodule Mixtape.Flusher do
     end
   end
 
-  # One record, one sync.
+  # One record, one sync, here and in the copy if there is one (`Mixtape.Copy`).
   defp commit(st, logs, g) do
+    # What is owed is in the journal already, and is not put there twice.
+    with {:ok, st} <- confirm(st), {:ok, st} <- journal(st, logs, g), do: confirm(st)
+  end
+
+  defp confirm(st) do
+    case if(st.owed == [] and Copy.here?(), do: :ok, else: Copy.reach()) do
+      :ok ->
+        for {ref, to} <- st.owed, do: :atomics.put(ref, @committed, to)
+        {:ok, %{st | owed: []}}
+
+      {:error, why} ->
+        {:error, {:copy, why}, st}
+    end
+  end
+
+  defp journal(st, logs, g) do
     new =
       for {path, id, ref} <- logs, from = :atomics.get(ref, @committed) + 1, lines = take(id, from, :atomics.get(ref, 1), g, []), lines != [] do
         {path, from, lines, ref}
@@ -178,8 +200,7 @@ defmodule Mixtape.Flusher do
       case Disk.append(st.journal, record) do
         :ok ->
           :ok = Disk.sync(st.journal)
-          for {_, from, lines, ref} <- new, do: :atomics.put(ref, @committed, from + length(lines) - 1)
-          {:ok, %{st | length: st.length + IO.iodata_length(record)}}
+          {:ok, %{st | owed: for({_, from, lines, ref} <- new, do: {ref, from + length(lines) - 1}), length: st.length + IO.iodata_length(record)}}
 
         {:error, why} ->
           # Half a record may be there, and nothing may follow it.
@@ -227,6 +248,9 @@ defmodule Mixtape.Flusher do
       {:ok, st}
     end
   end
+
+  # The journal is all there is of what is owed.
+  defp do_cut(%{owed: [_ | _]} = st), do: st
 
   defp do_cut(st) do
     case try_cut(st) do
@@ -282,7 +306,14 @@ defmodule Mixtape.Flusher do
 
     if why != was do
       :persistent_term.put(:mx_trouble, why)
-      Mixtape.Kernel.note(if why, do: %{"ev" => "disk_refuses", "why" => to_string(why)}, else: %{"ev" => "disk_again", "after" => to_string(was)})
+
+      # Of the copy its own process tells more.
+      case {why, was} do
+        {nil, {:copy, _}} -> Mixtape.Kernel.note(%{"ev" => "copy_back"})
+        {nil, _} -> Mixtape.Kernel.note(%{"ev" => "disk_again", "after" => to_string(was)})
+        {{:copy, _}, _} -> :ok
+        _ -> Mixtape.Kernel.note(%{"ev" => "disk_refuses", "why" => to_string(why)})
+      end
     end
   end
 

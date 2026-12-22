@@ -177,8 +177,33 @@ TimeoutStopSec=60
 - **Is it well?** `mx sync` exits with 0 when the system answers and what it has is safe on the disk. For the Cells, follow the events (see "Noticing").
 - **Set `keep_mb`** (above), and leave room on the disk for twice that for each Cell.
 - **A sender hears when it is too fast.** A send to an inlet that is at its cap is answered `{"error":":full"}` and was not taken: wait a little and send it again.
-- **Backups.** A snapshot of the disk, all of it at one moment, is a good backup at any time: starting from it is the same as starting after a power cut. A copy made file by file (`cp`, `rsync`) is only good while the system is down.
+- **Backups.** `mx backup /backups/monday` writes everything, as it is at one moment, to a new directory while the system runs. To use one, start a system on it (`MX_ROOT=/backups/monday mx up`), after copying it if you want to keep it. Do not copy a running system with `cp` or `rsync`: the files would be from different moments.
 - **The door is a file only its owner can write to**, and whoever can write to it can run programs. There is no network port. The files under the root are as readable as you make that directory.
+
+## On two servers
+
+A backup loses what came after it. A **copy** loses nothing that was promised:
+
+```
+mx copy 'ssh other /opt/mixtape/bin/mx receive /var/lib/shop'      here: keep a live copy there
+mx copy                                                            how it is with it ("live": true)
+```
+
+From the moment it is live (event `copy_whole`), whatever Mixtape promises is on both disks: `mx send` answers, and an outside program acts, only when the copy has the line too. That adds one trip there and back and one sync to each promise, not to each line.
+
+**This machine is lost.** On the other one:
+
+```
+mx takeover /var/lib/shop          it receives nothing any more, ever
+MX_ROOT=/var/lib/shop mx up        and it goes on
+```
+
+A request that was out when the machine died is asked again there under the same `MX_ID`. Files your outside programs keep for themselves are not there; kept files are.
+
+- **The copy cannot be reached** (event `copy_lost`, with the reason): nothing is promised, taken in or done outside until it is back, and then everything goes on by itself. This is what makes `takeover` safe while this machine may still be running somewhere, cut off. If the copy is gone for good, `mx copy off` goes on without one: do that only when nobody has gone on over there.
+- **If you would rather go on than wait,** `mx copy '...' --no-wait`. Then the last moment can be missing there, and before a takeover you must be sure that this machine is off.
+- **ssh** should notice a dead line and never ask: `ssh -o BatchMode=yes -o ServerAliveInterval=5 ...`. A copy that says nothing for 10 seconds is given up on and begun again; what never changes is not sent twice.
+- **Coming back.** The old machine never writes over the one that went on. Move its directory away, then on the new one: `mx copy 'ssh old ... mx receive /var/lib/shop'`.
 
 ## Reading a line
 
@@ -209,18 +234,18 @@ cells/shop/totals/
   steps.log    one line per step: n, the input it read, the program, us (time), red (work), outputs or err
   events.log   deaths, recoveries, failed steps, program swaps
   ctl.log      every command it was given
-  in/NAME.log  input NAME: every line it was sent
+  in/NAME.log  input NAME: every line it was sent (NAME~2 once it was cut and wired again)
   out/NAME.log an output that was tapped
   state.N      checkpoint after step N. This one is binary: use mx state
 ```
 
 A long log is in more than one file: `steps.log` holds the newest lines, and `steps.log.1-9000` lines 1 to 9000 (sealed at 8 MB, sooner under a small `keep_mb`). `mx steps`, `events` and `ctl` read across them. Follow one by hand with `tail -F`, not `tail -f`.
 
-At the root: `gen/` holds every program, `kept/` every kept file, `cut` says how far each log is safe, `events.log` records every Cell's events and, after a crash, which lines of which logs were dropped (`unclean_shutdown`), `door` names the socket, `limits` holds the system's own `keep_mb`.
+At the root: `gen/` holds every program, `kept/` every kept file, `cut` says how far each log is safe, `events.log` records every Cell's events and, after a crash, which lines of which logs were dropped (`unclean_shutdown`), `door` names the socket, `limits` holds the system's own `keep_mb`, `journal` the newest lines of every log until they are safe in their own files, `id` which system this is, `copy` where its copy is. Beside a root that is a copy there are `NAME.standby/` and `NAME.a` or `NAME.b`, which the name leads to.
 
 In `mx top`, RED is reductions per step: the VM's unit of work, about one function call. Unlike wall time it does not move with machine load, so it is the number to compare.
 
-Writes go through one door: a Unix socket (its path is in the file `door`) that takes one line of JSON and answers with one. `mx raw '<json>'` sends any request. The ops: `gen`, `spawn`, `wire`, `inlet`, `tap`, `send`, `ctl` (with `cmd`: `exec`, `kill`, `limits`), `n`, `sync`, `halt`.
+Writes go through one door: a Unix socket (its path is in the file `door`) that takes one line of JSON and answers with one. `mx raw '<json>'` sends any request. The ops: `gen`, `spawn`, `wire`, `inlet`, `tap`, `follow`, `unwire`, `rm`, `send`, `ctl` (with `cmd`: `exec`, `kill`, `limits`), `n`, `sync`, `copy`, `backup`, `halt`.
 
 ## License
 

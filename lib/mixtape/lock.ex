@@ -25,14 +25,7 @@ defmodule Mixtape.Lock do
   def init(root) do
     File.mkdir_p!(root)
 
-    # The path of a socket is limited to about 100 bytes and a root can be deeper, so it is
-    # reached through a short link. The socket itself is in the root.
-    link = Path.join(System.tmp_dir!(), "mx-#{System.pid()}-#{System.unique_integer([:positive])}")
-    :ok = File.ln_s(root, link)
-    found = claim(Path.join(link, "lock"))
-    File.rm(link)
-
-    case found do
+    case through_link(root, &claim(Path.join(&1, "lock"))) do
       {:ok, socket} ->
         File.write!(Path.join(root, "pid"), System.pid() <> "\n")
         {:ok, socket}
@@ -71,6 +64,19 @@ defmodule Mixtape.Lock do
             {:error, why}
         end
     end
+  end
+
+  @doc "Does somebody hold the lock of this directory?"
+  def taken?(dir), do: File.dir?(dir) and through_link(dir, &answers?(Path.join(&1, "lock")))
+
+  # The path of a socket is limited to about 100 bytes and a root can be deeper, so it is
+  # reached through a short link. The socket itself is in the root.
+  defp through_link(dir, fun) do
+    link = Path.join(System.tmp_dir!(), "mx-#{System.pid()}-#{System.unique_integer([:positive])}")
+    :ok = File.ln_s(dir, link)
+    result = fun.(link)
+    File.rm(link)
+    result
   end
 
   defp answers?(path) do

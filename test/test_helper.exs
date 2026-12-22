@@ -82,6 +82,7 @@ defmodule Mixtape.PowerCut do
       {:append, f, data}, d -> d |> have(f) |> change(f, {:append, IO.iodata_to_binary(data)})
       {:truncate, f, size}, d -> d |> have(f) |> change(f, {:truncate, size})
       {:write, f, data}, d -> d |> fresh(f) |> change(f, {:append, IO.iodata_to_binary(data)})
+      {:chmod, _, _}, d -> d
       {:sync, f}, d -> if(id = d.now[f], do: update_in(d.inodes[id], fn {on, since} -> {play(on, Enum.reverse(since)), []} end), else: d)
       {:rename, a, b}, d -> if(id = d.now[a], do: %{d | now: d.now |> Map.delete(a) |> Map.put(b, id)} |> name(b, {:link, b, id}) |> name(a, {:unlink, a}), else: d)
       {:rm, f}, d -> %{d | now: Map.delete(d.now, f)} |> name(f, {:unlink, f})

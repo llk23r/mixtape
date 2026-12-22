@@ -45,11 +45,20 @@
 #   mx limits <cell> '<limits>'                  change a Cell's limits; it is started again to take them
 #   mx limits / '{"keep_mb": 200}'               how much history every Cell without a keep_mb of its own keeps; the oldest goes first
 #   mx kill <cell>                               kill a Cell (it recovers from its logs)
+#
+# Not lose it
+#   mx backup <new directory>                    everything as it is at this moment, while it runs; a system can be started on it
+#   mx copy '<command>' [--no-wait]              keep a live copy on another disk: the command ends in `mx receive <dir>`, as in
+#                                                'ssh other mx receive /var/lib/shop'. Nothing is promised that is not there too
+#                                                (with --no-wait it is, and the last moment can be missing)
+#   mx copy | mx copy off                        how it is with the copy | end it
+#   mx takeover [dir]                            on the other machine: go on with the copy. It receives nothing any more; then mx up
+#
 #   mx n <cell> | mx sync | mx raw '<json>'      steps done | make everything so far safe from a crash | any request to the door
 
 ROOT="${MX_ROOT:-.mixtape}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
+abs() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 # One line in, one line out. On Linux nc must be told to hang up once it has said its line.
 [ "$(uname)" = Linux ] && NC="nc -N -U" || NC="nc -U"
 [ "$(uname)" = Linux ] && command -v socat >/dev/null && NC="socat -t 60 - UNIX-CONNECT:"
@@ -65,7 +74,7 @@ store() { ask "{\"op\":\"gen\",\"file\":\"$(abs "$1")\"}" | sed -n 's/.*"ok":"\(
 
 cmd="$1"; argc=$#
 case "$cmd" in
-  up)     mkdir -p "$ROOT"; R="$(abs "$ROOT")"
+  up)     [ -e "$ROOT.standby/id" ] || mkdir -p "$ROOT"; R="$(abs "$ROOT")"
           alive && { echo "already up: $R"; exit 0; }
           rm -f "$R/door"
           # What the last one said when it died is worth keeping.
@@ -77,7 +86,7 @@ case "$cmd" in
           # A long journal takes a while: wait for as long as it is at it.
           while kill -0 $vm 2>/dev/null; do alive && break; sleep 0.1; done
           alive && echo "up: $R" || { echo "did not come up, see $R/node.log"; exit 1; } ;;
-  run)    mkdir -p "$ROOT"; R="$(abs "$ROOT")"; cd "$HERE" && exec mix run --no-halt -e 'Mixtape.main(hd(System.argv()))' "$R" < /dev/null ;;
+  run)    [ -e "$ROOT.standby/id" ] || mkdir -p "$ROOT"; R="$(abs "$ROOT")"; cd "$HERE" && exec mix run --no-halt -e 'Mixtape.main(hd(System.argv()))' "$R" < /dev/null ;;
   down)   ask '{"op":"halt"}' >/dev/null || exit 0
           pid=$(cat "$ROOT/pid" 2>/dev/null)
           for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
@@ -121,6 +130,16 @@ case "$cmd" in
   kill)   need $argc 2 "kill <cell>"; ask "{\"op\":\"ctl\",\"cell\":\"$2\",\"cmd\":{\"op\":\"kill\"}}" ;;
   gen)    need $argc 2 "gen <program file>"; ask "{\"op\":\"gen\",\"file\":\"$(abs "$2")\"}" ;;
   raw)    need $argc 2 "raw '<json>'"; ask "$2" ;;
+  copy)   case "$2" in
+            '') ask '{"op":"copy"}' ;;
+            off) ask '{"op":"copy","to":null}' ;;
+            *) W=true; [ "$3" = "--no-wait" ] && W=false
+               ask "{\"op\":\"copy\",\"to\":\"$(printf '%s' "$2" | sed 's/[\\"]/\\&/g')\",\"wait\":$W}" ;;
+          esac ;;
+  receive) need $argc 2 "receive <dir>"; R="$(abs "$2")"; cd "$HERE" && ELIXIR_ERL_OPTIONS=-noinput exec mix run --no-start -e 'Mixtape.Receive.main(hd(System.argv()))' "$R" ;;
+  takeover) [ $argc -ge 2 ] && ROOT="$2"
+          tool 'case Mixtape.Receive.takeover(hd(System.argv())) do :ok -> IO.puts("it is a system of its own now: start it with mx up or mx run"); {:error, why} -> IO.puts(why); System.halt(1) end' ;;
+  backup) need $argc 2 "backup <new directory>"; said=$(ask "{\"op\":\"backup\",\"to\":\"$(abs "$2")\"}"); printf '%s\n' "$said"; case "$said" in *'"error"'*|'') exit 1 ;; esac ;;
   sync)   said=$(ask '{"op":"sync"}'); printf '%s\n' "$said"; case "$said" in *'"error"'*|'') exit 1 ;; esac ;;
   top)    tool 'Mixtape.Tools.print_top(hd(System.argv()))' ;;
   map)    tool 'Mixtape.Tools.print_map(hd(System.argv()))' ;;

@@ -124,6 +124,9 @@ defmodule Mixtape.Kernel do
     File.mkdir_p!(Path.join(root, "gen"))
     File.mkdir_p!(Path.join(root, "cells"))
     :persistent_term.put(:mx_root, root)
+    Disk.tables()
+    Mixtape.Copy.prepare(root)
+    unless File.exists?(Path.join(root, "id")), do: Disk.durable!(Path.join(root, "id"), Base.encode16(:crypto.strong_rand_bytes(16), case: :lower))
     :persistent_term.put(:mx_t0, System.monotonic_time(:millisecond))
     :persistent_term.put(:mx_g, :atomics.new(1, signed: false))
     # A Cell whose removal was cut short is removed.
@@ -147,7 +150,7 @@ defmodule Mixtape.Kernel do
     # After a crash, say what the files were brought back to: the lines of each log that
     # were past the last safe point and so were dropped (none, most of the time).
     st = if existing != [] and not File.exists?(clean), do: note(st, %{"ev" => "unclean_shutdown", "dropped" => Map.new(dropped)}), else: st
-    File.rm(clean)
+    Disk.rm(clean)
 
     for path <- existing, do: finish_wires(path, existing)
     # What the last system started and did not live to end.
@@ -313,7 +316,7 @@ defmodule Mixtape.Kernel do
     kind = Gen.kind(source)
     file = Gen.file(hash, kind)
     unless File.read(file) == {:ok, source}, do: Disk.durable!(file, source)
-    if kind == :exec, do: File.chmod!(file, 0o755)
+    if kind == :exec, do: :ok = Disk.chmod(file, 0o755)
 
     try do
       Gen.compile(hash)
@@ -322,7 +325,7 @@ defmodule Mixtape.Kernel do
         calls when is_list(calls) and calls != [] ->
           :code.purge(Gen.module(hash))
           :code.delete(Gen.module(hash))
-          File.rm(file)
+          Disk.rm(file)
           {:reply, {:error, "this program would not give the same result for the same input: it calls #{Enum.join(calls, ", ")}. Use ctx.now for the time; no clock, random numbers, files or environment."}, st}
 
         _ ->
@@ -330,7 +333,7 @@ defmodule Mixtape.Kernel do
       end
     rescue
       e ->
-        File.rm(file)
+        Disk.rm(file)
         {:reply, {:error, Exception.message(e)}, st}
     end
   end
@@ -353,7 +356,7 @@ defmodule Mixtape.Kernel do
 
       # The journal may still hold lines of the Cell that had this name: end it first.
       path in st.removed and Flusher.cut() != :ok ->
-        {:reply, {:error, "the disk cannot be written (#{Flusher.trouble()})"}, st}
+        {:reply, {:error, Flusher.says(Flusher.trouble())}, st}
 
       true ->
         dir = dir(path)
@@ -541,7 +544,7 @@ defmodule Mixtape.Kernel do
   def handle_call({:send, to, inn, body, trace}, _from, st) do
     case if(why = Flusher.trouble(), do: {:refused, why}, else: inlet(to, inn, st)) do
       {:refused, why} ->
-        {:reply, {:error, "the disk cannot be written (#{why}): nothing is taken in until it can"}, st}
+        {:reply, {:error, "#{Flusher.says(why)}: nothing is taken in until it can"}, st}
 
       {nil, st} ->
         {:reply, {:error, "#{to} has no inlet named #{inn}"}, st}
@@ -558,6 +561,21 @@ defmodule Mixtape.Kernel do
           {:reply, {:ok, id}, st}
         end
     end
+  end
+
+  # Where a copy of all this is kept, or nowhere.
+  def handle_call({:copy, nil}, _from, st) do
+    Disk.rm(Path.join(root(), "copy"))
+    Disk.sync_dir(root())
+    Mixtape.Copy.reload()
+    {:reply, :ok, note(st, %{"ev" => "copy_off"})}
+  end
+
+  def handle_call({:copy, to, wait}, _from, st) do
+    # Until it is whole once, the system goes on without it: there is nothing to go on with there.
+    Disk.durable!(Path.join(root(), "copy"), JSON.encode!(%{"to" => to, "wait" => wait, "joined" => false}))
+    Mixtape.Copy.reload()
+    {:reply, :ok, note(st, %{"ev" => "copy_set", "to" => to, "wait" => wait})}
   end
 
   # The system's own limits: `keep_mb`, for its events and for every Cell without one.
@@ -647,6 +665,7 @@ defmodule Mixtape.Kernel do
     :ok = Forget.rest()
     for {path, _, slots, _} <- :ets.tab2list(:mx_cells), do: reap(path, slots)
     if Flusher.cut() == :ok, do: Disk.durable(Path.join(root(), "clean"), "")
+    Mixtape.Copy.finish()
     {:reply, :ok, st}
   end
 

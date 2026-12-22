@@ -119,6 +119,12 @@ defmodule Mixtape.PowerTest do
     IO.puts("\n    power guard: #{length(moments)} power cuts over #{length(ops)} disk operations with #{forgot} forgettings, at most #{Enum.max(lost)} lines past the last promise were there too")
   end
 
+  test "waiting for a file that is gone says so, and does not make it again" do
+    file = fresh_root("gone")
+    assert {:error, :enoent} = Disk.sync(file)
+    refute File.exists?(file), "it is back, with nothing in it"
+  end
+
   test "a full disk: nothing dies, nothing false is promised, and when there is room again it goes on with nothing lost" do
     root = fresh_root("full")
     {:ok, _} = Mixtape.boot(root, anchor_ms: 20)
