@@ -105,7 +105,7 @@ cells/shop/totals/
 - **After a crash, recovery may start further back than it needs to.** Three checkpoints are kept; if the disk is more than three behind, recovery starts from an older one. Still exact, only slower.
 - **Repeatability is checked, not proven.** Steps are run twice now and then, and recovery compares each line it rewrites, so a program that reads the clock or draws random numbers is caught. Not caught: a program whose result depends on something that only changes across a restart of the VM (the order of a map with atom keys can, P9). A compile-time allowlist of pure functions would close it; it is not built.
 - **One delay per wire.** The delay is set when the wire is made, and cannot be changed after. A Cell that needs two different waits has two wires, or counts rounds of one.
-- **After a crash of the VM, an outside program can be left running.** A killed Cell's program is ended; a dead VM's is not.
+- **An outside program that leaves its process group outlives its Cell.** Its Cell's death, a stop, or the next start after a crash ends the program and everything in its group (its shell writes the pid to `running` before it becomes the program). One that starts a session of its own has left on purpose, and is not followed.
 - **A step costs about 30 to 55 microseconds** on a busy Mac, measured; the program's own share was 0.5. Most of it is JSON and the checkpoint file. Fine for most work, slow for a hot path.
 - **An old line is read by scanning its file from the start.** A sealed file is 8 MB at most, so this no longer grows with the log.
 - **Kept files only grow.** Dropping files no line names any more is not built. (Logs are bounded by `keep_mb`.)

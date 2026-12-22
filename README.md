@@ -134,6 +134,7 @@ An outside program is any script starting with `#!`. It is how a Cell touches th
 - **Killing the whole VM** (`kill -9`, a crash, the machine running out of memory) loses only lines accepted in the last flush, about 20 ms. Nothing is ever repeated or reordered, and no output is left without the step that made it. `mx up` brings everything back.
 - **`mx send` answers once its line is safe.** A program writing to the door directly can send many lines, then `{"op":"sync"}`: when that answers, all of them are safe.
 - **A power cut** loses no more than that: each flush is synced to the disk, and `mx send` answers after the sync.
+- **Outside programs** that were running when the system died are ended at the next start, with everything they started, before any Cell runs. A request that got no answer is asked again under the same `MX_ID`.
 - **A full disk** loses nothing. New lines are refused with the reason, `sync` says it cannot promise, the Cells wait, and everything goes on by itself once there is room (events `disk_refuses`, `disk_again`).
 
 ## Running for months: how much history to keep

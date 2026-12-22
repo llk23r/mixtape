@@ -21,6 +21,7 @@ defmodule Mixtape.Kernel do
       in/NAME.log  the lines waiting on, and already read from, input NAME
       *.log.A-B    lines A to B of a log, sealed (see Mixtape.Segments)
       files/       where an outside program puts what it makes (screenshots, downloads)
+      running      the pid of its outside program, while one runs
   """
   use GenServer
 
@@ -146,6 +147,8 @@ defmodule Mixtape.Kernel do
     File.rm(clean)
 
     for path <- existing, do: finish_wires(path, existing)
+    # What the last system started and did not live to end.
+    for path <- existing, do: Mixtape.Exec.leftover(dir(path))
 
     # The namespace on disk is the record of what exists: every Cell found there starts again.
     st = Enum.reduce(existing, st, fn path, st -> start_cell(register(path), st) end)
@@ -501,7 +504,7 @@ defmodule Mixtape.Kernel do
     st = %{st | halting: true}
     for {pid, _} <- st.pids, do: Process.exit(pid, :kill)
     st = drain_exits(st)
-    for {_, _, slots, _} <- :ets.tab2list(:mx_cells), do: reap(slots)
+    for {path, _, slots, _} <- :ets.tab2list(:mx_cells), do: reap(path, slots)
     if Mixtape.Flusher.cut() == :ok, do: Disk.durable(Path.join(root(), "clean"), "")
     {:reply, :ok, st}
   end
@@ -524,7 +527,10 @@ defmodule Mixtape.Kernel do
 
   # A Cell that dies while waiting for an outside program leaves that program
   # running. End it: nothing may outlive the Cell that started it.
-  defp reap(slots), do: Mixtape.Exec.kill(:atomics.exchange(slots, @os_pid, 0), Path.join(root(), "gen"))
+  defp reap(path, slots) do
+    Mixtape.Exec.kill(:atomics.exchange(slots, @os_pid, 0))
+    Mixtape.Exec.leftover(dir(path))
+  end
 
   defp kill(path) do
     case pid_of(path) do
@@ -559,7 +565,7 @@ defmodule Mixtape.Kernel do
         slots = slots(path)
         n = :atomics.get(slots, @n)
         in_step = :atomics.exchange(slots, @started, 0) != 0
-        reap(slots)
+        reap(path, slots)
         # A death inside the program counts against the input that was running.
         if in_step, do: :atomics.add(slots, @attempts, 1)
         st = cell_event(path, %{"ev" => "died", "n" => n, "why" => why(reason), "in_step" => in_step}, st)

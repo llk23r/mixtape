@@ -55,6 +55,30 @@ defmodule Mixtape.Exec do
   # can end that process if the Cell dies first.
   @os_pid 9
 
+  # The program's own shell writes down its pid, then becomes the program.
+  @once ~S(echo $$ >"$4"; exec "$1" "$2" 2>"$3")
+  @stay ~S(echo $$ >"$3"; exec "$1" 2>>"$2")
+
+  # $1 is the process group, $2 the root. Linux is read through /proc, because a small
+  # server often has no `ps`.
+  @kill ~S"""
+  if [ -r /proc/self/stat ]; then
+    group() { cat /proc/[0-9]*/stat 2>/dev/null | awk -v g="$1" '{ pid = $1; sub(/^.*\) /, ""); if ($3 == g && $1 != "Z") print pid }'; }
+    ours() { cat "/proc/$1/cmdline" "/proc/$1/environ" 2>/dev/null | tr '\0' '\n' | grep -qF -e "$2/gen/" -e "MX_FILES=$2/cells/"; }
+  else
+    group() { ps -A -o pid=,pgid=,stat= | awk -v g="$1" '$2 == g && $3 !~ /^Z/ { print $1 }'; }
+    ours() { ps -Eww -o command= -p "$1" | grep -qF -e "$2/gen/" -e "MX_FILES=$2/cells/"; }
+  fi
+  for p in $(group "$1"); do
+    if ours "$p" "$2"; then
+      kill -9 -- "-$1"
+      n=0
+      while [ -n "$(group "$1")" ] && [ $n -lt 100 ]; do n=$((n + 1)); sleep 0.02; done
+      break
+    fi
+  done
+  """
+
   @doc "Run the program for one request and return the reply."
   def run(file, body, ctx, %{limits: %{"stay" => true}} = cell), do: ask(file, body, ctx, cell)
 
@@ -67,7 +91,8 @@ defmodule Mixtape.Exec do
     env = env(limits, MX_ID: ctx.id, MX_TRACE: ctx.trace, MX_CELL: path, MX_N: ctx.n, MX_FILES: files, MX_ROOT: root())
 
     # `exec` makes the program take the shell's place, so the pid we hold is the program's.
-    args = ["-c", ~S(exec "$1" "$2" 2>"$3"), "sh", file, JSON.encode!(body), err]
+    running = Path.join(dir, "running")
+    args = ["-c", @once, "sh", file, JSON.encode!(body), err, running]
     port = Port.open({:spawn_executable, "/bin/sh"}, [:binary, :exit_status, :hide, args: args, env: env, cd: files])
 
     os_pid =
@@ -88,12 +113,13 @@ defmodule Mixtape.Exec do
           %{"error" => "exit #{code}: #{tail(err, out)}"}
 
         :timeout ->
-          kill(os_pid, file)
+          kill(os_pid)
           close(port)
           %{"error" => "no answer in #{budget} ms"}
       end
 
     :atomics.put(slots, @os_pid, 0)
+    File.rm(running)
     File.rm(err)
     Map.put(reply, "re", body)
   end
@@ -121,7 +147,7 @@ defmodule Mixtape.Exec do
 
         :timeout ->
           # It may be stuck for good: end it. The next request starts a new one.
-          kill(os_pid, file)
+          kill(os_pid)
           close(port)
           forget(slots)
           %{"error" => "no answer in #{budget} ms"}
@@ -136,8 +162,8 @@ defmodule Mixtape.Exec do
       {port, os_pid, ^file} ->
         if Port.info(port), do: {port, os_pid}, else: start(file, dir, slots, path, limits)
 
-      {port, os_pid, old} ->
-        kill(os_pid, old)
+      {port, os_pid, _old} ->
+        kill(os_pid)
         close(port)
         start(file, dir, slots, path, limits)
 
@@ -152,7 +178,7 @@ defmodule Mixtape.Exec do
     err = Path.join(dir, "stderr")
     File.write!(err, "")
     env = env(limits, MX_CELL: path, MX_FILES: files, MX_ROOT: root())
-    port = Port.open({:spawn_executable, "/bin/sh"}, [:binary, :exit_status, :hide, args: ["-c", ~S(exec "$1" 2>>"$2"), "sh", file, err], env: env, cd: files])
+    port = Port.open({:spawn_executable, "/bin/sh"}, [:binary, :exit_status, :hide, args: ["-c", @stay, "sh", file, err, Path.join(dir, "running")], env: env, cd: files])
 
     os_pid =
       case Port.info(port, :os_pid) do
@@ -259,14 +285,32 @@ defmodule Mixtape.Exec do
   end
 
   @doc """
-  End an outside program and anything it started. Only if the process with that pid
-  is still running this program: a pid can be handed to someone else.
+  End an outside program and everything it started that is still in its process group.
+
+  A pid can have been handed to someone else since. So the group is ended only if one
+  process in it is ours: it runs a program of this system, or was started by one (it has
+  its `MX_FILES`, which a program that put another in its place has too).
   """
-  def kill(os_pid, file) when is_integer(os_pid) and os_pid > 0 do
-    script = ~S(ps -ww -o command= -p "$1" | grep -qF "$2" && { pkill -9 -P "$1"; kill -9 "$1"; }; true)
-    System.cmd("/bin/sh", ["-c", script, "sh", "#{os_pid}", file], stderr_to_stdout: true)
+  def kill(os_pid) when is_integer(os_pid) and os_pid > 1 do
+    System.cmd("/bin/sh", ["-c", @kill, "sh", "#{os_pid}", root()], stderr_to_stdout: true)
     :ok
   end
 
-  def kill(_os_pid, _file), do: :ok
+  def kill(_os_pid), do: :ok
+
+  @doc """
+  End the program a Cell's directory says is running, if there is one. The program's own
+  shell wrote its pid there before it became the program, so a program that ran when the
+  whole system died is found at the next start.
+  """
+  def leftover(dir) do
+    file = Path.join(dir, "running")
+
+    with {:ok, text} <- File.read(file) do
+      with {pid, _} <- Integer.parse(text), do: kill(pid)
+      File.rm(file)
+    end
+
+    :ok
+  end
 end
