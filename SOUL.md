@@ -32,7 +32,7 @@ What an outside program is set up with is the limit `env`: its parent gives it, 
 
 1. **A Cell only computes.** Whatever it wants done leaves as a line on a wire.
 2. **The record comes before the outputs.** Each step writes its record, then its outputs. No output exists without the record of the step that made it. This one ordering makes a Cell safe to kill at any instant: a new process loads the last checkpoint, re-runs the recorded steps in recorded order, and writes any outputs that are missing.
-   The disk keeps the same promise when the whole VM dies. Every line gets a number in the order lines were written anywhere, and each flush writes a consistent cut: every log up to its last line at or before one number, then the file `cut`, which names how far each log goes. At boot every log is brought back to the last cut, so the files never hold a line without the lines it came from.
+   The disk keeps the same promise when the whole VM dies or the power goes. Every line gets a number in the order lines were written anywhere. Each commit takes every line up to one number, from all logs together, and adds them to one file, `journal`, as one record with a checksum, and syncs it (`Mixtape.Flusher`). So one sync makes everything safe, however many Cells there are, and a record is wholly there or not at all. The lines then go to their own files, and now and then a `cut` ends the journal: the files are synced and it starts empty. A boot brings every file back to the cut and runs the journal over it, so the files never hold a line without the lines it came from.
 3. **The records are the order.** State is the fold of the program over the step records. Nothing else decides order.
 4. **Measuring is not optional.** Every step record carries what the step cost. There is no instrumentation to add.
 5. **Capability is possession.** A Cell reaches only what its parent wired to it. It cannot change its own limits, wires or program.
@@ -40,6 +40,16 @@ What an outside program is set up with is the limit `env`: its parent gives it, 
 7. **Stopping is killing.** There is no graceful path, because none is needed.
 8. **The edge always answers.** Every request to an outside program gets exactly one reply, carrying the request: its result, its failure, or "no answer in time". The world cannot be replayed, so an answered request is never run again; one whose answer was lost is asked again under the same id.
 9. **Mechanism, not policy.** The kernel runs, records, limits and kills. Deciding what to do about a failure belongs to ordinary Cells and tools that read the logs.
+
+## The disk
+
+Everything written to disk goes through `Mixtape.Disk`, which has two kinds of write: one that promises nothing until a sync, and one that is on the disk when it returns. Three rules follow from what a disk really does:
+
+- **What others rely on is on the disk first.** A file is synced before a name points to it, a checkpoint before the history it stands for is dropped, a kept file before a line names it.
+- **A disk that refuses loses nothing.** When it is full, lines stay in memory, `sync` and `send` say so instead of promising, Cells wait, and it goes on by itself when there is room.
+- **A sync that fails ends the system.** What the disk then holds is unknown, so it starts again from the disk, as after a crash.
+
+`test/power_test.exs` writes down every disk operation of a run and builds the disks a power cut could have left at many moments of it. A write that goes around `Mixtape.Disk` is a write that guard cannot see.
 
 ## Forgetting
 
@@ -90,7 +100,7 @@ cells/shop/totals/
 
 ## Known gaps
 
-- **A power cut is not covered, only a crash of the VM.** Files are written without fsync, so what the OS had not yet put on disk can go. Crash safety is guarded by killing the VM with `kill -9` under load (`test/plug_test.exs`); a power cut needs an fsync of each file before the cut is committed.
+- **A power cut is guarded by a model of a disk, not by pulling plugs.** The model takes back, tears or zeroes whatever was not synced. A disk that lies about a sync is beyond it. On macOS a sync is the system's `fsync`, which leaves the data in the drive's own cache; on Linux it reaches the drive.
 - **A line accepted in the last flush (about 20 ms) can be lost in a crash.** `mx send` waits until its line is safe; a client of the door passes `"sync": true`, or sends `sync` after a batch.
 - **After a crash, recovery may start further back than it needs to.** Three checkpoints are kept; if the disk is more than three behind, recovery starts from an older one. Still exact, only slower.
 - **Repeatability is checked, not proven.** Steps are run twice now and then, and recovery compares each line it rewrites, so a program that reads the clock or draws random numbers is caught. Not caught: a program whose result depends on something that only changes across a restart of the VM (the order of a map with atom keys can, P9). A compile-time allowlist of pure functions would close it; it is not built.

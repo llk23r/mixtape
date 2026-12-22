@@ -58,7 +58,7 @@ defmodule Mixtape.ForgetTest do
 
   test "far past its limit and dying at random, a Cell stays small, is right to the last line, and what it kept can still be explained" do
     root = fresh_root("forget")
-    {:ok, _} = Mixtape.boot(root, forget_ms: 50)
+    {:ok, _} = Mixtape.boot(root, forget_ms: 50, anchor_ms: 20)
     pair(%{"keep_mb" => 0.5, "chaos" => 0.0005})
     n = 30_000
 
@@ -119,7 +119,7 @@ defmodule Mixtape.ForgetTest do
 
   test "whoever has not read a line holds it, is named, and lets go when it has; a failed line that is gone is said to be gone" do
     root = fresh_root("hold")
-    {:ok, _} = Mixtape.boot(root, forget_ms: 50)
+    {:ok, _} = Mixtape.boot(root, forget_ms: 50, anchor_ms: 20)
     pair(%{"keep_mb" => 0.3})
 
     # A follower whose program takes for ever over its first line.
@@ -166,13 +166,14 @@ defmodule Mixtape.ForgetTest do
   test "a crash when every recent checkpoint is ahead of the disk: there is still one to start from" do
     root = fresh_root("ahead")
     # The disk is written only when this test says so.
-    {:ok, _} = Mixtape.boot(root, flush_ms: 3_600_000, forget_ms: 3_600_000)
+    {:ok, _} = Mixtape.boot(root, flush_ms: 3_600_000, forget_ms: 3_600_000, anchor_ms: 1)
     # A limit too small to ever be met: forgetting goes as far as it is allowed to, so
     # only the anchor stands between it and a checkpoint that is not safe.
     pair(%{"keep_mb" => 0.01})
     feed!(1..3000)
     wait_until("the lines", 20_000, fn -> Mixtape.n("/f/sink") == 3000 end)
     Mixtape.sync()
+    Process.sleep(50)
     Forget.now()
     assert Tools.beginning(root, "/f/chain") > 0, "there is no full history to fall back on"
 
@@ -180,6 +181,7 @@ defmodule Mixtape.ForgetTest do
     feed!(3001..3600)
     wait_until("the lines", 20_000, fn -> Mixtape.n("/f/sink") == 3600 end)
     Mixtape.sync()
+    Process.sleep(50)
 
     # A thousand more steps, some fifteen checkpoints each, none of it in a log on disk.
     for i <- 3601..4600, do: send!("/f/chain", "in", %{"i" => i, "pad" => @pad})
@@ -207,7 +209,7 @@ defmodule Mixtape.ForgetTest do
 
   test "an old line that was just retried is kept until a crash could no longer ask for it again, and then it goes" do
     root = fresh_root("again")
-    {:ok, _} = Mixtape.boot(root, forget_ms: 3_600_000)
+    {:ok, _} = Mixtape.boot(root, forget_ms: 3_600_000, anchor_ms: 1)
     pair(%{"ckpt" => 500})
     send!("/f/chain", "in", %{"i" => 0, "bad" => true, "pad" => @pad})
     feed!(1..3000)
@@ -220,6 +222,7 @@ defmodule Mixtape.ForgetTest do
     :ok = Mixtape.ctl("/f/chain", %{"op" => "retry", "steps" => [1]})
     wait_until("the retry", 5_000, fn -> Mixtape.n("/f/chain") == 3602 end)
     Mixtape.sync()
+    Process.sleep(50)
     Forget.now()
     input = file(root, "cells/f/chain/in/in.log")
     assert Tools.beginning(root, "/f/chain") > 0, "the beginning did move"
@@ -235,6 +238,7 @@ defmodule Mixtape.ForgetTest do
     feed!(3651..6000)
     wait_until("the last lines", 20_000, fn -> Mixtape.n("/f/chain") == 6002 end)
     Mixtape.sync()
+    Process.sleep(50)
     for _ <- 1..3, do: Forget.now()
     assert Segments.first(input) > 1
     Mixtape.sync()
@@ -244,7 +248,7 @@ defmodule Mixtape.ForgetTest do
 
   test "without a limit nothing is dropped; the system's own limit reaches every Cell without one; an outside program's own files are left alone" do
     root = fresh_root("default")
-    {:ok, _} = Mixtape.boot(root, forget_ms: 50)
+    {:ok, _} = Mixtape.boot(root, forget_ms: 50, anchor_ms: 20)
     pair(%{})
     :ok = Mixtape.ctl("/f/sink", %{"op" => "limits", "set" => %{"keep_mb" => nil}})
     assert {:error, _} = Mixtape.ctl("/", %{"op" => "limits", "set" => %{"keep_mb" => 0}})
@@ -266,7 +270,7 @@ defmodule Mixtape.ForgetTest do
     assert Segments.first(file(root, "cells/f/sink/in/in.log")) == 1, "null keeps everything, whatever the system's limit"
     Mixtape.halt()
 
-    {:ok, _} = Mixtape.boot(root, forget_ms: 50)
+    {:ok, _} = Mixtape.boot(root, forget_ms: 50, anchor_ms: 20)
     assert Forget.budget("/f/chain") == round(0.3 * 1_048_576), "the system's limit is on disk"
     assert Forget.budget("/f/sink") == nil
     assert File.read!(mine) == "one\ntwo\n", "a boot cuts back our logs, not what a program keeps in files/"

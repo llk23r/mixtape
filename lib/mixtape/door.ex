@@ -39,9 +39,17 @@ defmodule Mixtape.Door do
   end
 
   defp accept(listener) do
-    {:ok, conn} = :gen_tcp.accept(listener)
-    pid = spawn(fn -> serve(conn) end)
-    :gen_tcp.controlling_process(conn, pid)
+    case :gen_tcp.accept(listener) do
+      {:ok, conn} ->
+        pid = spawn(fn -> receive(do: (:yours -> serve(conn))) end)
+        :gen_tcp.controlling_process(conn, pid)
+        send(pid, :yours)
+
+      # Out of file descriptors, or a caller gone before it was let in: not a reason to stop.
+      {:error, _} ->
+        Process.sleep(50)
+    end
+
     accept(listener)
   end
 

@@ -27,7 +27,7 @@ defmodule Mixtape.Forget do
   """
   use GenServer
 
-  alias Mixtape.{Log, Segments}
+  alias Mixtape.{Disk, Log, Segments}
   alias Mixtape.Kernel, as: K
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -196,9 +196,13 @@ defmodule Mixtape.Forget do
         drop(log, 1) > 0
 
       {_, {:start, n}} ->
-        for k <- K.checkpoints(dir), k < n, do: File.rm(Path.join(dir, "state.#{k}"))
-        K.event(cell, %{"ev" => "forgot", "steps_up_to" => n})
-        true
+        # The new beginning is on the disk before the old one goes.
+        if K.sync_checkpoint(dir, n) do
+          for k <- K.checkpoints(dir), k < n, do: Disk.rm(Path.join(dir, "state.#{k}"))
+          Disk.sync_dir(dir)
+          K.event(cell, %{"ev" => "forgot", "steps_up_to" => n})
+          true
+        end
     end
   end
 
@@ -207,7 +211,7 @@ defmodule Mixtape.Forget do
   defp next_start(dir, anchor, points, far) do
     later = dir |> K.checkpoints() |> Enum.filter(&(&1 <= anchor.n)) |> Enum.sort() |> Enum.drop(1)
     later = if far, do: Enum.drop(later, div(length(later), 2)), else: later
-    Enum.find(later, fn n -> (ck = read(dir, n)) && Map.get(ck, :applied, 0) >= points end)
+    Enum.find(later, fn n -> (ck = K.read_checkpoint(dir, n)) && Map.get(ck, :applied, 0) >= points end)
   end
 
   # Drop every sealed file that lies wholly before the beginning.
@@ -222,8 +226,8 @@ defmodule Mixtape.Forget do
 
         # The checkpoint is read only when there may be something to drop.
         with true <- Enum.any?([{"", steps} | ins], fn {_, log} -> length(Segments.sealed(Log.file(log))) > 1 end),
-             %{} = start <- read(dir, n),
-             %{} = now <- read(dir, anchor.n) do
+             %{} = start <- K.read_checkpoint(dir, n),
+             %{} = now <- K.read_checkpoint(dir, anchor.n) do
           drop_to(steps, min(n, floor(st, steps, others)))
           # A step after the beginning that was a retry read a line from before it.
           again = MapSet.difference(Map.get(now, :redone, MapSet.new()), Map.get(start, :redone, MapSet.new()))
@@ -235,13 +239,6 @@ defmodule Mixtape.Forget do
           end
         end
     end
-  end
-
-  # nil if the Cell took it away meanwhile: the next look will see what there is then.
-  defp read(dir, n) do
-    K.read_checkpoint(dir, n)
-  rescue
-    File.Error -> nil
   end
 
   # How far the others are done with a log. Nobody else: as far as it goes.
@@ -282,7 +279,7 @@ defmodule Mixtape.Forget do
 
     for {_, to, path} <- gone do
       Log.dropped(log, to)
-      File.rm!(path)
+      :ok = Disk.rm(path)
     end
 
     length(gone)

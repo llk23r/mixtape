@@ -24,7 +24,7 @@ defmodule Mixtape.Kernel do
   """
   use GenServer
 
-  alias Mixtape.{Cell, Forget, Gen, Log}
+  alias Mixtape.{Cell, Disk, Forget, Gen, Log}
 
   @slots 9
   @started 1
@@ -72,9 +72,24 @@ defmodule Mixtape.Kernel do
   end
 
   @doc "Write a checkpoint. Which older ones stay is the Cell's to say (`Cell.checkpoint`)."
-  def write_checkpoint(dir, %{n: n} = ck), do: write_atomic(Path.join(dir, "state.#{n}"), :erlang.term_to_binary(ck))
+  # It carries a checksum: until it is synced, a power cut can leave any part of it.
+  def write_checkpoint(dir, %{n: n} = ck, how \\ :loose) do
+    data = :erlang.term_to_binary(ck)
+    apply(Disk, how, [Path.join(dir, "state.#{n}"), [<<"MXC1", :erlang.crc32(data)::32>>, data]])
+  end
 
-  def read_checkpoint(dir, n), do: dir |> Path.join("state.#{n}") |> File.read!() |> :erlang.binary_to_term()
+  @doc "A checkpoint, or nil if it is gone or not whole."
+  def read_checkpoint(dir, n) do
+    case File.read(Path.join(dir, "state.#{n}")) do
+      {:ok, <<"MXC1", crc::32, data::binary>>} -> if :erlang.crc32(data) == crc, do: :erlang.binary_to_term(data)
+      # From before checkpoints had a checksum.
+      {:ok, <<131, _::binary>> = data} -> :erlang.binary_to_term(data)
+      _ -> nil
+    end
+  end
+
+  @doc "Wait until a checkpoint is on the disk. False if it is gone."
+  def sync_checkpoint(dir, n), do: Disk.sync(Path.join(dir, "state.#{n}")) == :ok and Disk.sync_dir(dir) == :ok
 
   @doc "The rebuilds a Cell was asked for, each with its program and step (`at`, nil until it is done)."
   def rebuilds(dir) do
@@ -93,14 +108,11 @@ defmodule Mixtape.Kernel do
   defp segments(path), do: String.split(path, "/", trim: true)
   defp read_json(file), do: file |> File.read!() |> JSON.decode!()
 
-  defp write_atomic(file, data) do
-    tmp = file <> ".tmp"
-    File.write!(tmp, data)
-    File.rename!(tmp, file)
-  end
+  @doc "What a Cell is (its program, limits, wires) is on the disk before anything goes by it."
+  def write_json(file, term), do: Disk.durable!(file, [JSON.encode!(term), ?\n])
 
-  @doc false
-  def write_json(file, term), do: write_atomic(file, [JSON.encode!(term), ?\n])
+  @doc "An event of the system itself."
+  def note(map), do: GenServer.cast(__MODULE__, {:note, map})
 
   # ------------------------------------------------------------------- GenServer
 
@@ -133,6 +145,8 @@ defmodule Mixtape.Kernel do
     st = if existing != [] and not File.exists?(clean), do: note(st, %{"ev" => "unclean_shutdown", "dropped" => Map.new(dropped)}), else: st
     File.rm(clean)
 
+    for path <- existing, do: finish_wires(path, existing)
+
     # The namespace on disk is the record of what exists: every Cell found there starts again.
     st = Enum.reduce(existing, st, fn path, st -> start_cell(register(path), st) end)
     {:ok, st}
@@ -147,6 +161,12 @@ defmodule Mixtape.Kernel do
 
       _ ->
         []
+    end
+  end
+
+  defp finish_wires(path, cells) do
+    for {inn, %{"from" => from, "out" => out} = w} <- config(path).wires["in"], from in cells, config(from).wires["out"][out] == nil do
+      update_wires(from, &put_in(&1, ["out", out], w |> Map.take(["log", "cap", "delay"]) |> Map.merge(%{"to" => path, "in" => inn})))
     end
   end
 
@@ -193,7 +213,7 @@ defmodule Mixtape.Kernel do
       [] ->
         file = Log.file(path)
         File.mkdir_p!(Path.dirname(file))
-        unless File.exists?(file), do: File.touch!(file)
+        unless File.exists?(file), do: :ok = Disk.touch(file)
         lines = Log.count(file)
         ref = :atomics.new(9, signed: true)
         for slot <- [1, 2, 3, 6], do: :atomics.put(ref, slot, lines)
@@ -229,7 +249,7 @@ defmodule Mixtape.Kernel do
     hash = Gen.hash(source)
     kind = Gen.kind(source)
     file = Gen.file(hash, kind)
-    unless File.exists?(file), do: File.write!(file, source)
+    unless File.read(file) == {:ok, source}, do: Disk.durable!(file, source)
     if kind == :exec, do: File.chmod!(file, 0o755)
 
     try do
@@ -270,11 +290,12 @@ defmodule Mixtape.Kernel do
 
       true ->
         dir = dir(path)
-        File.mkdir_p!(Path.join(dir, "in"))
-        File.write!(Path.join(dir, "gen"), hash <> "\n")
+        Disk.mkdir(Path.join(dir, "in"))
         write_json(Path.join(dir, "limits"), limits)
         write_json(Path.join(dir, "wires"), %{"in" => %{}, "out" => %{}})
-        write_checkpoint(dir, %{n: 0, state: Gen.init(Gen.compile(hash)), pos: %{}, cur: %{}})
+        :ok = write_checkpoint(dir, %{n: 0, state: Gen.init(Gen.compile(hash)), pos: %{}, cur: %{}}, :durable)
+        # Last: a directory with a `gen` is a Cell, and a Cell has all of the above.
+        Disk.durable!(Path.join(dir, "gen"), hash <> "\n")
         st = cell_ctl(path, %{"op" => "spawn", "gen" => hash, "limits" => limits}, st)
         {:reply, :ok, start_cell(register(path), st)}
     end
@@ -302,8 +323,10 @@ defmodule Mixtape.Kernel do
 
       true ->
         {_, st} = open_log(lane, st)
-        update_wires(to, &put_in(&1, ["in", inn], Map.merge(%{"log" => lane, "cap" => cap, "from" => from}, held)))
-        update_wires(from, &put_in(&1, ["out", out], Map.merge(%{"log" => lane, "cap" => cap, "to" => to}, held)))
+        # Two files, the reader's first. It names the writer's output, so that a boot can
+        # finish a wire a crash left half made.
+        update_wires(to, &put_in(&1, ["in", inn], Map.merge(%{"log" => lane, "cap" => cap, "from" => from, "out" => out}, held)))
+        update_wires(from, &put_in(&1, ["out", out], Map.merge(%{"log" => lane, "cap" => cap, "to" => to, "in" => inn}, held)))
         st = cell_ctl(from, Map.merge(%{"op" => "wire", "out" => out, "to" => to, "in" => inn}, held), st)
         st = cell_ctl(to, Map.merge(%{"op" => "wire", "in" => inn, "from" => from, "out" => out}, held), st)
         reload(from)
@@ -373,7 +396,10 @@ defmodule Mixtape.Kernel do
   end
 
   def handle_call({:send, to, inn, body, trace}, _from, st) do
-    case inlet(to, inn, st) do
+    case if(why = Mixtape.Flusher.trouble(), do: {:refused, why}, else: inlet(to, inn, st)) do
+      {:refused, why} ->
+        {:reply, {:error, "the disk cannot be written (#{why}): nothing is taken in until it can"}, st}
+
       {nil, st} ->
         {:reply, {:error, "#{to} has no inlet named #{inn}"}, st}
 
@@ -426,7 +452,7 @@ defmodule Mixtape.Kernel do
               write_json(file, points)
               {:reply, {:error, "#{path} cannot be rebuilt: its limit keep_mb has let the start of its history go. Give the new program a step clause that takes over the state it has, and swap it in without --rebuild."}, st}
             else
-              write_atomic(Path.join(dir(path), "gen"), gen <> "\n")
+              Disk.durable!(Path.join(dir(path), "gen"), gen <> "\n")
               reload(path)
               wake(path)
               {:reply, :ok, st}
@@ -476,8 +502,7 @@ defmodule Mixtape.Kernel do
     for {pid, _} <- st.pids, do: Process.exit(pid, :kill)
     st = drain_exits(st)
     for {_, _, slots, _} <- :ets.tab2list(:mx_cells), do: reap(slots)
-    Mixtape.Flusher.sync()
-    File.write!(Path.join(root(), "clean"), "")
+    if Mixtape.Flusher.cut() == :ok, do: Disk.durable(Path.join(root(), "clean"), "")
     {:reply, :ok, st}
   end
 
@@ -519,6 +544,7 @@ defmodule Mixtape.Kernel do
   end
 
   @impl true
+  def handle_cast({:note, map}, st), do: {:noreply, note(st, map)}
   def handle_cast({:event, path, map}, st), do: {:noreply, cell_event(path, map, st)}
 
   # A Cell's process died. Say so, and start it again: it recovers from its logs.

@@ -8,10 +8,9 @@ defmodule Mixtape.Log do
   evicts old lines, and a read of an evicted line comes from the file.
 
   Every line also gets a number in one order shared by all logs: the order in which
-  lines were written anywhere. The Flusher uses it to write a consistent cut, and the
-  file `cut` says how many lines of each log that cut holds. If the whole VM dies,
-  `restore/1` brings every log back to the last cut at the next boot, so the files
-  never hold a line without the lines it came from.
+  lines were written anywhere. The Flusher uses it to make lines safe in that order, so
+  whatever a crash or a power cut leaves, `restore/1` never brings back a line without the
+  lines it came from.
 
   A line is one JSON object. It never contains a raw newline.
   """
@@ -25,7 +24,7 @@ defmodule Mixtape.Log do
   @evicted 3
   @consumed 4
   @reader 5
-  # 6 is the last line covered by a committed cut
+  # 6 is the last line that is safe: in the journal, or in its file before the cut
   @committed 6
   @followed 7
   # 8 is the last line that was dropped (`Mixtape.Forget`)
@@ -52,7 +51,7 @@ defmodule Mixtape.Log do
   @doc "Position of the log's primary reader: the last line it has finished with."
   def consumed(%{ref: ref}), do: :atomics.get(ref, @consumed)
 
-  @doc "The last line that is safe from a crash of the VM."
+  @doc "The last line that is safe from a crash and a power cut."
   def committed(%{ref: ref}), do: :atomics.get(ref, @committed)
 
   @doc "The number of the first line still kept."
@@ -150,31 +149,53 @@ defmodule Mixtape.Log do
   end
 
   @doc """
-  At boot, before anything reads the files: bring every log back to the last cut.
+  At boot, before anything reads the files: bring every log back to what is safe.
 
-  Lines past the cut were written after it and may come from lines that never
-  reached the disk, so they go. So does a torn last line. A checkpoint past the
-  steps its Cell still has is from the part that went, so it goes too.
+  Each file goes back to the last cut (lines after it may be half written), then the
+  journal is run over them (`Mixtape.Flusher`). A checkpoint that is not whole, or is of
+  steps its Cell does not have, goes too.
 
   Returns `[{log, lines dropped}]` for every log that lost something.
   """
   def restore(root) do
-    committed =
-      case File.read(Path.join(root, "cut")) do
-        {:ok, data} -> JSON.decode!(data)["logs"]
-        _ -> nil
-      end
+    cut = read_cut(root)
+    files = files(root)
+    before = Map.new(files, &{Path.relative_to(&1, root), count(&1)})
+    for file <- files, do: Mixtape.Segments.tidy(file)
+    for file <- files, do: truncate(file, cut["logs"] && Map.get(cut["logs"], Path.relative_to(file, root), 0))
+    have = Map.new(files, &{Path.relative_to(&1, root), count(&1)})
 
-    dropped =
-      for file <- files(root), rel = Path.relative_to(file, root), keep = committed && Map.get(committed, rel, 0), lost = truncate(file, keep), lost > 0 do
-        {rel, lost}
-      end
+    journal = with({:ok, data} <- File.read(Path.join(root, "journal")), do: data, else: (_ -> ""))
 
-    for steps <- Path.wildcard(Path.join(root, "cells/**/steps.log")), dir = Path.dirname(steps), have = count(steps), n <- Mixtape.Kernel.checkpoints(dir), n > have do
-      File.rm!(Path.join(dir, "state.#{n}"))
+    {have, new} =
+      Mixtape.Flusher.replay(journal, cut["journal"] || 0, {have, %{}}, fn path, from, lines, {have, new} ->
+        n = Map.get(have, path, 0)
+        if from > n + 1, do: raise("the journal goes on at line #{from} of #{path}, which has #{n}")
+        lines = Enum.drop(lines, n - from + 1)
+        {Map.put(have, path, n + length(lines)), Map.update(new, path, [lines], &[lines | &1])}
+      end)
+
+    for {path, lines} <- new do
+      file = Path.join(root, path)
+      File.mkdir_p!(Path.dirname(file))
+      :ok = Mixtape.Disk.append(file, for(batch <- Enum.reverse(lines), line <- batch, do: [line, ?\n]))
     end
 
-    dropped
+    for steps <- files, Path.basename(steps) == "steps.log", dir = Path.dirname(steps), n <- Mixtape.Kernel.checkpoints(dir) do
+      # One from before the beginning was on its way out.
+      whole? = n <= Map.get(have, Path.relative_to(steps, root), 0) and n >= Mixtape.Segments.first(steps) - 1 and Mixtape.Kernel.read_checkpoint(dir, n) != nil
+      unless whole?, do: Mixtape.Disk.rm(Path.join(dir, "state.#{n}"))
+    end
+
+    for {path, n} <- before, lost = n - have[path], lost > 0, do: {path, lost}
+  end
+
+  @doc false
+  def read_cut(root) do
+    case File.read(Path.join(root, "cut")) do
+      {:ok, data} -> JSON.decode!(data)
+      _ -> %{}
+    end
   end
 
   @doc false
@@ -197,10 +218,7 @@ defmodule Mixtape.Log do
     offset = List.last(kept) || 0
 
     if offset < byte_size(data) do
-      {:ok, fd} = :file.open(file, [:read, :write, :raw, :binary])
-      {:ok, _} = :file.position(fd, offset)
-      :ok = :file.truncate(fd)
-      :ok = :file.close(fd)
+      :ok = Mixtape.Disk.truncate(file, offset)
       length(ends) - length(kept) + if(List.last(ends, 0) < byte_size(data), do: 1, else: 0)
     else
       0
@@ -212,129 +230,4 @@ defmodule Mixtape.Log do
 
   @doc "Decode one line of JSON."
   def term(line), do: JSON.decode!(line)
-end
-
-defmodule Mixtape.Flusher do
-  @moduledoc """
-  Writes the cache back to the files, and evicts lines that are safely on disk.
-
-  This is the only process that writes log files. Each pass writes a consistent cut:
-  it reads the order number of the latest write, then writes every log up to its
-  last line at or before that number. A line written because of another line always
-  has a later number, so the cut never holds a line without the lines it came from.
-  When the pass is done it commits the cut: the file `cut` names how many lines of
-  each log it holds. A pass the VM did not live to finish is not committed, and
-  `Mixtape.Log.restore/1` undoes it at the next boot.
-  """
-  use GenServer
-
-  def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
-
-  @doc "Write and commit everything written so far. Returns when it is safe from a crash of the VM."
-  def sync, do: GenServer.call(__MODULE__, :sync, 60_000)
-
-  @impl true
-  def init(opts) do
-    root = :persistent_term.get(:mx_root)
-    # What the files hold now, after the boot restored them: every log on disk, open
-    # or not, so a log nobody has opened yet is never cut back to nothing.
-    committed = Map.new(Mixtape.Log.files(root), &{Path.relative_to(&1, root), Mixtape.Log.count(&1)})
-    st = %{every: Keyword.get(opts, :flush_ms, 20), hot: Keyword.get(opts, :hot, 1024), root: root, committed: committed, bytes: %{}}
-    commit(st, 0, [])
-    Process.send_after(self(), :tick, st.every)
-    {:ok, st}
-  end
-
-  @impl true
-  def handle_info(:tick, st) do
-    st = flush(st)
-    Process.send_after(self(), :tick, st.every)
-    {:noreply, st}
-  end
-
-  @impl true
-  def handle_call(:sync, _from, st), do: {:reply, :ok, flush(st)}
-
-  defp flush(st) do
-    g = :atomics.get(:persistent_term.get(:mx_g), 1)
-    logs = :ets.tab2list(:mx_logs)
-
-    wrote =
-      Enum.reduce(logs, [], fn {path, id, ref}, wrote ->
-        flushed = :atomics.get(ref, 2)
-
-        case take(id, flushed + 1, :atomics.get(ref, 1), g, []) do
-          [] ->
-            wrote
-
-          lines ->
-            {:ok, fd} = :file.open(Mixtape.Log.file(path), [:append, :raw, :binary])
-            :ok = :file.write(fd, lines)
-            :ok = :file.close(fd)
-            :atomics.put(ref, 2, flushed + length(lines))
-            [{path, ref, IO.iodata_length(lines)} | wrote]
-        end
-      end)
-
-    st = if wrote != [], do: st |> commit(g, logs) |> seal(wrote), else: st
-    evict(logs, st.hot)
-    st
-  end
-
-  # A file that has grown long enough is sealed, after the cut that covers all of it is
-  # committed. So a boot only ever has to bring the open files back to the cut.
-  defp seal(st, wrote) do
-    Enum.reduce(wrote, st, fn {path, ref, size}, st ->
-      file = Mixtape.Log.file(path)
-      total = if known = st.bytes[path], do: known + size, else: File.stat!(file).size
-
-      if total >= Mixtape.Forget.seal_at(path) do
-        Mixtape.Segments.seal(file, :atomics.get(ref, 2))
-        File.touch!(file)
-        :atomics.put(ref, 9, :atomics.get(ref, 2))
-        put_in(st.bytes[path], 0)
-      else
-        put_in(st.bytes[path], total)
-      end
-    end)
-  end
-
-  # The lines of one log from `s` on, up to the first written after the cut.
-  defp take(id, s, written, g, acc) when s <= written do
-    case :ets.lookup(:mx_rec, {id, s}) do
-      [{_, line, lg}] when lg <= g -> take(id, s + 1, written, g, [[line, ?\n] | acc])
-      _ -> Enum.reverse(acc)
-    end
-  end
-
-  defp take(_id, _s, _written, _g, acc), do: Enum.reverse(acc)
-
-  defp commit(st, g, logs) do
-    committed = Enum.reduce(logs, st.committed, fn {path, _id, ref}, acc -> Map.put(acc, path, :atomics.get(ref, 2)) end)
-    file = Path.join(st.root, "cut")
-    File.write!(file <> ".tmp", JSON.encode!(%{"g" => g, "at" => System.system_time(:millisecond), "logs" => committed}))
-    File.rename!(file <> ".tmp", file)
-    # Only now are they safe. What is written while this runs is in the next cut.
-    for {_path, _id, ref} <- logs, do: :atomics.put(ref, 6, :atomics.get(ref, 2))
-    %{st | committed: committed}
-  end
-
-  # Evict only what is on disk and, on a wire, already read: a Cell with a deep
-  # backlog must never be sent to the file for lines it has not seen yet.
-  defp evict(logs, hot) do
-    for {_path, id, ref} <- logs do
-      evicted = :atomics.get(ref, 3)
-      safe = if :atomics.get(ref, 5) == 1, do: min(:atomics.get(ref, 2), :atomics.get(ref, 4)), else: :atomics.get(ref, 2)
-      target = safe - hot
-
-      if target > evicted do
-        # Mark the lines evicted before removing them, so a reader that misses one
-        # in the cache always knows to fetch it from the file.
-        :atomics.put(ref, 3, target)
-        for s <- (evicted + 1)..target, do: :ets.delete(:mx_rec, {id, s})
-      end
-    end
-
-    :ok
-  end
 end

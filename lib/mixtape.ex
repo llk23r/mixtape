@@ -12,6 +12,7 @@ defmodule Mixtape do
   @doc "Start the system on a root directory. Every Cell found there starts again."
   def boot(root, opts \\ []) do
     root = Path.expand(root)
+    if ms = opts[:anchor_ms], do: :persistent_term.put(:mx_anchor_ms, ms), else: :persistent_term.erase(:mx_anchor_ms)
 
     children = [
       %{id: Mixtape.Forget, start: {Mixtape.Forget, :start_link, [opts]}},
@@ -21,14 +22,32 @@ defmodule Mixtape do
     ]
 
     # The system outlives whoever booted it. `halt/0` is how it stops.
-    with {:ok, sup} <- Supervisor.start_link(children, strategy: :rest_for_one, name: Mixtape.Sup) do
+    # They share what is in memory, so none goes on without the others: if one dies, all
+    # start again from the disk, as after a crash.
+    with {:ok, sup} <- Supervisor.start_link(children, strategy: :one_for_all, name: Mixtape.Sup) do
       Process.unlink(sup)
+      # Dying again and again, the system gives up. A VM that is there only to run it must
+      # not stay behind looking alive: it ends, and whoever watches it starts it again.
+      if Application.get_env(:mixtape, :exit_on_halt), do: spawn(fn -> end_with(sup) end)
       {:ok, sup}
+    end
+  end
+
+  defp end_with(sup) do
+    ref = Process.monitor(sup)
+
+    receive do
+      {:DOWN, ^ref, _, _, why} ->
+        unless :persistent_term.get(:mx_halted, false) do
+          IO.puts(:stderr, "mixtape: the system died and could not start again: #{inspect(why, limit: 20)}")
+          System.halt(1)
+        end
     end
   end
 
   @doc "Stop the system: kill every Cell, then write everything to disk."
   def halt do
+    :persistent_term.put(:mx_halted, true)
     :ok = GenServer.call(K, :halt, 60_000)
     Supervisor.stop(Mixtape.Sup)
   end
@@ -100,7 +119,7 @@ defmodule Mixtape do
     end
   end
 
-  @doc "Write every log to disk now."
+  @doc "Make everything written so far safe. `:ok`, or `{:error, why}` when the disk refuses."
   def sync, do: Flusher.sync()
 
   @doc "Steps a Cell has finished."

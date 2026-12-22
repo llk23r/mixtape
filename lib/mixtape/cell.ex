@@ -31,7 +31,7 @@ defmodule Mixtape.Cell do
   @n 7
   @well 8
 
-  defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, rr: 0, since: 0, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0, cks: [], anchor: nil, again: [], marks: [], sealed: nil]
+  defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, rr: 0, since: 0, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0, cks: [], anchor: nil, again: [], marks: [], sealed: nil, anchored: nil]
 
   @doc false
   def run(path) do
@@ -194,6 +194,7 @@ defmodule Mixtape.Cell do
       |> Enum.filter(&(&1 <= have))
       |> Enum.sort(:desc)
       |> Stream.map(&K.read_checkpoint(st.dir, &1))
+      |> Stream.reject(&is_nil/1)
       |> Stream.filter(&there?(st, &1, fn log -> Log.len(log) end))
       |> Enum.reduce_while([], fn ck, acc -> if(safe?(st, ck), do: {:halt, [ck | acc]}, else: {:cont, [ck | acc]}) end)
       |> Enum.reverse()
@@ -212,6 +213,8 @@ defmodule Mixtape.Cell do
 
   defp loop(st) do
     st = mailbox(st)
+    # Nothing can be made safe just now: do not pile more up in memory.
+    if Mixtape.Flusher.trouble(), do: Process.sleep(50)
 
     case {st.redo, st.retry} do
       {nil, [{name, seq, old} | rest]} ->
@@ -237,10 +240,11 @@ defmodule Mixtape.Cell do
         :wake -> loop(st)
         msg -> loop(handle(st, msg))
       after
-        # Nothing to read now, but a held line comes due: that is this Cell's alarm.
-        alarm(st) ->
+        # Nothing to read now, but a held line comes due: that is this Cell's alarm. Or
+        # its anchor is behind: a Cell with nothing to do must not hold its history for ever.
+        min(alarm(st), anchor_due(st)) ->
           :atomics.put(st.slots, @awake, 1)
-          loop(st)
+          loop(drop_anchor(st))
       end
     end
   end
@@ -320,10 +324,20 @@ defmodule Mixtape.Cell do
   # the same place and land on the same state.
   defp rebuild(st, points) do
     {state, steps, failed} = fold(st, st.mod, st.n)
+    # The point names a step, so that step must be safe first: after a crash it would
+    # name one that never was.
+    until_safe()
     points = List.replace_at(points, st.applied, %{"gen" => st.gen, "at" => st.n})
     K.write_json(Path.join(st.dir, "rebuilds"), points)
     K.event(st.path, %{"ev" => "rebuilt", "n" => st.n, "gen" => st.gen, "steps" => steps, "failed" => failed})
     %{st | state: state, applied: st.applied + 1}
+  end
+
+  defp until_safe do
+    unless Mixtape.Flusher.sync() == :ok do
+      Process.sleep(200)
+      until_safe()
+    end
   end
 
   # Rebuild points recorded at step `at`, not yet in the state: apply them, in order.
@@ -656,7 +670,15 @@ defmodule Mixtape.Cell do
   defp checkpoint(st) do
     cur = Map.new(Tuple.to_list(st.ins), fn input -> {elem(input, 0), done(st, input)} end)
     ck = %{n: st.n, state: st.state, pos: st.pos, cur: cur, redone: st.redone, applied: st.applied}
-    K.write_checkpoint(st.dir, ck)
+
+    case K.write_checkpoint(st.dir, ck) do
+      :ok -> checkpointed(st, ck)
+      # A checkpoint only saves time. The next step tries again.
+      {:error, _} -> st
+    end
+  end
+
+  defp checkpointed(st, ck) do
     st = drop_anchor(%{st | since: 0, cks: [counts(ck) | Enum.reject(st.cks, &(&1.n == ck.n))]})
 
     waiting = Enum.take_while(st.cks, &(st.anchor == nil or &1.n > st.anchor.n))
@@ -664,7 +686,7 @@ defmodule Mixtape.Cell do
     on_disk = st.dir |> K.checkpoints() |> Enum.sort()
     st = mark(st, on_disk)
     keep = Enum.map(cks, & &1.n) ++ Enum.take(on_disk, 1) ++ st.marks
-    for n <- on_disk -- keep, do: File.rm(Path.join(st.dir, "state.#{n}"))
+    for n <- on_disk -- keep, do: Mixtape.Disk.rm(Path.join(st.dir, "state.#{n}"))
     %{st | cks: cks}
   end
 
@@ -679,14 +701,26 @@ defmodule Mixtape.Cell do
     end
   end
 
-  # The newest safe checkpoint is the anchor. Say so when it moves: what lies before it
-  # is not needed for recovery any more.
-  defp drop_anchor(st) do
-    case Enum.find(st.cks, &safe?(st, &1)) do
-      found when found == nil or found == st.anchor ->
-        st
+  # The newest safe checkpoint is the anchor, once it is synced. Say so when it moves:
+  # what lies before it is not needed for recovery any more. A sync takes a while, so it
+  # moves about once a second.
+  @anchor_ms 1000
+  defp anchor_ms, do: :persistent_term.get(:mx_anchor_ms, @anchor_ms)
 
-      ck ->
+  # How long until it is worth looking again; an atom, so more than any number, if never.
+  defp anchor_due(%{cks: [%{n: n} | _], anchor: %{n: n}}), do: :infinity
+  defp anchor_due(st), do: max((st.anchored || 0) + anchor_ms() - System.monotonic_time(:millisecond), 5)
+
+  defp drop_anchor(st) do
+    now = System.monotonic_time(:millisecond)
+    due? = st.anchored == nil or now - st.anchored >= anchor_ms()
+    ck = if due?, do: Enum.find(st.cks, &safe?(st, &1))
+
+    cond do
+      ck == nil or ck == st.anchor -> st
+      not K.sync_checkpoint(st.dir, ck.n) -> st
+      true ->
+        st = %{st | anchored: now}
         again = Enum.filter(st.again, fn {n, _, _} -> n > ck.n end)
         lines = for({_, name, seq} <- again, do: {name, seq}) ++ for({name, seq, _} <- st.retry, do: {name, seq})
         held = Enum.reduce(lines, %{}, fn {name, seq}, acc -> Map.update(acc, name, seq, &min(&1, seq)) end)

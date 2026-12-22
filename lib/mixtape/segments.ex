@@ -19,11 +19,30 @@ defmodule Mixtape.Segments do
     case File.ls(Path.dirname(file)) do
       {:ok, names} ->
         for(name <- names, String.starts_with?(name, lead), {from, to} <- range(String.replace_prefix(name, lead, "")), do: {from, to, Path.join(Path.dirname(file), name)})
-        |> Enum.sort()
+        |> Enum.sort(:desc)
+        |> unbroken()
 
       _ ->
         []
     end
+  end
+
+  # A power cut can bring back a file that was dropped, and not the one after it. A log is
+  # what runs without a gap up to its end.
+  defp unbroken(newest_first) do
+    Enum.reduce_while(newest_first, [], fn
+      part, [] -> {:cont, [part]}
+      {_, to, _} = part, [{from, _, _} | _] = acc -> if(to == from - 1, do: {:cont, [part | acc]}, else: {:halt, acc})
+    end)
+  end
+
+  @doc "At a boot: remove sealed files from before a gap."
+  def tidy(file) do
+    kept = for {_, _, path} <- sealed(file), do: path
+    lead = Path.basename(file) <> "."
+    dir = Path.dirname(file)
+    for name <- File.ls!(dir), String.starts_with?(name, lead), range(String.replace_prefix(name, lead, "")) != [], path = Path.join(dir, name), path not in kept, do: Mixtape.Disk.rm(path)
+    :ok
   end
 
   defp range(text) do
@@ -87,10 +106,19 @@ defmodule Mixtape.Segments do
     File.Error -> nil
   end
 
-  @doc "Seal `NAME.log`, which ends at line `to`. One rename: it has happened or it has not."
+  @doc """
+  Seal `NAME.log`, which ends at line `to` and is on the disk. One rename, and on the disk
+  before a line goes to the new `NAME.log`: it has happened or it has not.
+  """
   def seal(file, to) do
     from = base(file) + 1
-    if to >= from, do: File.rename!(file, "#{file}.#{from}-#{to}")
+
+    if to >= from do
+      :ok = Mixtape.Disk.rename(file, "#{file}.#{from}-#{to}")
+      :ok = Mixtape.Disk.touch(file)
+      :ok = Mixtape.Disk.sync_dir(Path.dirname(file))
+    end
+
     :ok
   end
 

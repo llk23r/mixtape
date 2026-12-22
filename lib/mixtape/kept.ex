@@ -19,11 +19,13 @@ defmodule Mixtape.Kept do
     file = file(root, name)
 
     unless File.read(file) == {:ok, bytes} do
-      File.mkdir_p!(Path.dirname(file))
-      tmp = "#{file}.#{System.unique_integer([:positive])}.tmp"
-      File.write!(tmp, bytes)
+      Mixtape.Disk.mkdir(Path.dirname(file))
+      tmp = "#{file}.#{System.unique_integer([:positive])}"
+      # On the disk before any line can name it.
+      Mixtape.Disk.durable!(tmp, bytes)
       File.chmod!(tmp, 0o444)
-      File.rename!(tmp, file)
+      :ok = Mixtape.Disk.rename(tmp, file)
+      :ok = Mixtape.Disk.sync_dir(Path.dirname(file))
     end
 
     name

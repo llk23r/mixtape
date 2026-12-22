@@ -668,9 +668,9 @@ defmodule Mixtape.Tools do
   @doc false
   def state_before(root, path, steps, lanes, first) do
     dir = Path.join(root, Path.dirname(cell_file(path, "x")))
-    n = dir |> Mixtape.Kernel.checkpoints() |> Enum.filter(&(&1 < first)) |> Enum.max(fn -> nil end)
-    n || raise ArgumentError, "step #{first} of #{path} is before the start of its history: its limit keep_mb let everything up to step #{beginning(root, path)} go"
-    ck = Mixtape.Kernel.read_checkpoint(dir, n)
+    ck = dir |> Mixtape.Kernel.checkpoints() |> Enum.filter(&(&1 < first)) |> Enum.sort(:desc) |> Enum.find_value(&Mixtape.Kernel.read_checkpoint(dir, &1))
+    ck || raise ArgumentError, "step #{first} of #{path} is before the start of its history: its limit keep_mb let everything up to step #{beginning(root, path)} go"
+    n = ck.n
     points = Mixtape.Kernel.rebuilds(dir)
 
     # Steps after the checkpoint, each with the program that ran it, and any rebuild
