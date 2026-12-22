@@ -38,6 +38,7 @@
 #   mx exec <cell> <file | hash> --rebuild       the same, but the new program builds its own state from the whole history
 #   mx gen <program file>                        store a program, print its hash
 #   mx limits <cell> '<limits>'                  change a Cell's limits; it is started again to take them
+#   mx limits / '{"keep_mb": 200}'               how much history every Cell without a keep_mb of its own keeps; the oldest goes first
 #   mx kill <cell>                               kill a Cell (it recovers from its logs)
 #   mx n <cell> | mx sync | mx raw '<json>'      steps done | make everything so far safe from a crash | any request to the door
 
@@ -48,7 +49,9 @@ ask() { printf '%s\n' "$1" | nc -U "$(cat "$ROOT/door" 2>/dev/null)" 2>/dev/null
 alive() { [ -S "$(cat "$ROOT/door" 2>/dev/null)" ] && printf '{"op":"sync"}\n' | nc -U "$(cat "$ROOT/door")" >/dev/null 2>&1; }
 need() { [ "$1" -ge "$2" ] || { echo "usage: mx $3"; exit 64; }; }
 tool() { R="$(abs "$ROOT")"; code="$1"; shift; (cd "$HERE" && mix run --no-start -e "$code" "$R" "$@"); }
-log() { f="$ROOT/cells$2/$1.log"; [ -d "$ROOT/cells$2" ] || { echo "no Cell $2 (mx ls lists them)"; exit 1; }; [ -s "$f" ] && tail -n "${3:-20}" "$f" || echo "nothing in $2's $1 log yet"; }
+# A long log is in several files: NAME.log.FROM-TO, then NAME.log. All of them, oldest first.
+whole() { for s in $(cd "$(dirname "$1")" && ls | sed -n "s/^$(basename "$1")\.\([0-9]*-[0-9]*\)$/\1/p" | sort -n); do cat "$1.$s"; done; cat "$1" 2>/dev/null; }
+log() { f="$ROOT/cells$2/$1.log"; [ -d "$ROOT/cells$2" ] || { echo "no Cell $2 (mx ls lists them)"; exit 1; }; out=$(whole "$f" | tail -n "${3:-20}"); [ -n "$out" ] && printf '%s\n' "$out" || echo "nothing in $2's $1 log yet"; }
 store() { ask "{\"op\":\"gen\",\"file\":\"$(abs "$1")\"}" | sed -n 's/.*"ok":"\([0-9a-f]*\)".*/\1/p'; }
 
 cmd="$1"; argc=$#

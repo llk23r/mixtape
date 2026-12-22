@@ -25,8 +25,13 @@ defmodule Mixtape.Log do
   @evicted 3
   @consumed 4
   @reader 5
-  # 6 is free; 7 says whether some Cell follows this log
+  # 6 is the last line covered by a committed cut
+  @committed 6
   @followed 7
+  # 8 is the last line that was dropped (`Mixtape.Forget`)
+  @dropped 8
+  # 9 is the last line in a sealed file
+  @sealed 9
 
   defstruct [:id, :ref, :path]
 
@@ -46,6 +51,20 @@ defmodule Mixtape.Log do
 
   @doc "Position of the log's primary reader: the last line it has finished with."
   def consumed(%{ref: ref}), do: :atomics.get(ref, @consumed)
+
+  @doc "The last line that is safe from a crash of the VM."
+  def committed(%{ref: ref}), do: :atomics.get(ref, @committed)
+
+  @doc "The number of the first line still kept."
+  def first(%{ref: ref}), do: :atomics.get(ref, @dropped) + 1
+
+  @doc "The last line in a sealed file (`Mixtape.Segments`)."
+  def sealed(%{ref: ref}), do: :atomics.get(ref, @sealed)
+
+  @doc false
+  def dropped(path, seq) do
+    with [{_, _, ref}] <- :ets.lookup(@logs, path), do: :atomics.put(ref, @dropped, seq)
+  end
 
   @doc "Say that a Cell reads this log as an input, so unread lines stay in the cache."
   def has_reader(%{ref: ref}), do: :atomics.put(ref, @reader, 1)
@@ -103,7 +122,7 @@ defmodule Mixtape.Log do
     seq
   end
 
-  @doc "Read line `seq`, or nil if it has not been written."
+  @doc "Read line `seq`, or nil if it has not been written or is no longer kept."
   def read(%{id: id, ref: ref} = log, seq) do
     case :ets.lookup(@rec, {id, seq}) do
       [{_, line, _g}] -> line
@@ -123,12 +142,7 @@ defmodule Mixtape.Log do
 
       _ ->
         lines =
-          file(path)
-          |> File.stream!()
-          |> Stream.drop(seq - 1)
-          |> Stream.take(@chunk)
-          |> Enum.map(&String.trim_trailing(&1, "\n"))
-          |> List.to_tuple()
+          path |> file() |> Mixtape.Segments.chunk(seq, @chunk) |> List.to_tuple()
 
         Process.put({:mx_cold, id}, {seq, lines})
         if tuple_size(lines) > 0, do: elem(lines, 0)
@@ -164,14 +178,19 @@ defmodule Mixtape.Log do
   end
 
   @doc false
-  def files(root), do: Path.wildcard(Path.join(root, "cells/**/*.log")) ++ Path.wildcard(Path.join(root, "*.log"))
+  # Not `node.log`, and not what an outside program keeps in its Cell's `files/`: those
+  # are not ours to cut.
+  def files(root), do: root |> Mixtape.Segments.files() |> Enum.reject(&(Path.relative_to(&1, root) == "node.log" or "files" in Path.split(Path.relative_to(&1, root))))
 
   @doc false
-  def count(file), do: file |> File.read!() |> :binary.matches("\n") |> length()
+  def count(file), do: Mixtape.Segments.count(file)
 
-  # Keep the first `keep` whole lines of a file (all whole lines when nil). Returns
-  # how many lines were dropped, a torn last line counting as one.
+  # Keep a log's lines up to number `keep` (all whole lines when nil). Returns how many
+  # were dropped, a torn last line counting as one. Only the open file can hold lines
+  # past the cut: a file is sealed after the cut that covers it is committed.
   defp truncate(file, keep) do
+    unless File.exists?(file), do: File.touch!(file)
+    keep = keep && max(keep - Mixtape.Segments.base(file), 0)
     data = File.read!(file)
     ends = for {pos, 1} <- :binary.matches(data, "\n"), do: pos + 1
     kept = if keep, do: Enum.take(ends, keep), else: ends
@@ -220,7 +239,7 @@ defmodule Mixtape.Flusher do
     # What the files hold now, after the boot restored them: every log on disk, open
     # or not, so a log nobody has opened yet is never cut back to nothing.
     committed = Map.new(Mixtape.Log.files(root), &{Path.relative_to(&1, root), Mixtape.Log.count(&1)})
-    st = %{every: Keyword.get(opts, :flush_ms, 20), hot: Keyword.get(opts, :hot, 1024), root: root, committed: committed}
+    st = %{every: Keyword.get(opts, :flush_ms, 20), hot: Keyword.get(opts, :hot, 1024), root: root, committed: committed, bytes: %{}}
     commit(st, 0, [])
     Process.send_after(self(), :tick, st.every)
     {:ok, st}
@@ -241,7 +260,7 @@ defmodule Mixtape.Flusher do
     logs = :ets.tab2list(:mx_logs)
 
     wrote =
-      Enum.reduce(logs, false, fn {path, id, ref}, wrote ->
+      Enum.reduce(logs, [], fn {path, id, ref}, wrote ->
         flushed = :atomics.get(ref, 2)
 
         case take(id, flushed + 1, :atomics.get(ref, 1), g, []) do
@@ -253,13 +272,31 @@ defmodule Mixtape.Flusher do
             :ok = :file.write(fd, lines)
             :ok = :file.close(fd)
             :atomics.put(ref, 2, flushed + length(lines))
-            true
+            [{path, ref, IO.iodata_length(lines)} | wrote]
         end
       end)
 
-    st = if wrote, do: commit(st, g, logs), else: st
+    st = if wrote != [], do: st |> commit(g, logs) |> seal(wrote), else: st
     evict(logs, st.hot)
     st
+  end
+
+  # A file that has grown long enough is sealed, after the cut that covers all of it is
+  # committed. So a boot only ever has to bring the open files back to the cut.
+  defp seal(st, wrote) do
+    Enum.reduce(wrote, st, fn {path, ref, size}, st ->
+      file = Mixtape.Log.file(path)
+      total = if known = st.bytes[path], do: known + size, else: File.stat!(file).size
+
+      if total >= Mixtape.Forget.seal_at(path) do
+        Mixtape.Segments.seal(file, :atomics.get(ref, 2))
+        File.touch!(file)
+        :atomics.put(ref, 9, :atomics.get(ref, 2))
+        put_in(st.bytes[path], 0)
+      else
+        put_in(st.bytes[path], total)
+      end
+    end)
   end
 
   # The lines of one log from `s` on, up to the first written after the cut.
@@ -277,6 +314,8 @@ defmodule Mixtape.Flusher do
     file = Path.join(st.root, "cut")
     File.write!(file <> ".tmp", JSON.encode!(%{"g" => g, "at" => System.system_time(:millisecond), "logs" => committed}))
     File.rename!(file <> ".tmp", file)
+    # Only now are they safe. What is written while this runs is in the next cut.
+    for {_path, _id, ref} <- logs, do: :atomics.put(ref, 6, :atomics.get(ref, 2))
     %{st | committed: committed}
   end
 

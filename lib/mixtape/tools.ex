@@ -30,10 +30,27 @@ defmodule Mixtape.Tools do
     end
   end
 
-  def lines(root, rel) do
-    file = Path.join(root, rel)
-    if File.exists?(file), do: file |> File.stream!() |> Enum.map(&JSON.decode!/1), else: []
+  @doc "Every line of a log that is still kept. Its first may not be line 1: see `numbered/2`."
+  def lines(root, rel), do: root |> numbered(rel) |> elem(1)
+
+  @doc "The same, with the number of the first: `{first, lines}`."
+  def numbered(root, rel) do
+    {first, lines} = root |> Path.join(rel) |> Mixtape.Segments.lines()
+    {first, Enum.map(lines, &JSON.decode!/1)}
   end
+
+  @doc "How many lines a log has had, the ones no longer kept included."
+  def total(root, rel), do: root |> Path.join(rel) |> Mixtape.Segments.count()
+
+  @doc "Lines `from` to `to` of a log, or nil if some are no longer kept."
+  def span(root, rel, from, to) do
+    {first, lines} = numbered(root, rel)
+    if from >= first, do: Enum.slice(lines, (from - first)..(to - first)//1)
+  end
+
+  # Steps know their own number.
+  defp last_n([]), do: 0
+  defp last_n(steps), do: List.last(steps)["n"]
 
   @doc false
   def cell_file(path, file), do: Path.join(["cells" | String.split(path, "/", trim: true)] ++ [file])
@@ -64,13 +81,14 @@ defmodule Mixtape.Tools do
 
       waiting =
         for {name, %{"log" => log}} <- wires(root, path)["in"], into: %{} do
-          {name, length(File.stream!(Path.join(root, log)) |> Enum.to_list()) - Map.get(taken, name, 0)}
+          # A line that is no longer kept was read.
+          {name, total(root, log) - max(Map.get(taken, name, 0), Mixtape.Segments.first(Path.join(root, log)) - 1)}
         end
 
       %{
         cell: path,
         gen: gen,
-        steps: length(steps),
+        steps: last_n(steps),
         since: length(mine),
         failed: unresolved(steps),
         p50_us: pct(us, 0.50),
@@ -162,7 +180,7 @@ defmodule Mixtape.Tools do
   @doc "A Cell's state after step `n` (default: its last step), rebuilt from the files."
   def state(root, path, n \\ nil) do
     steps = lines(root, cell_file(path, "steps.log"))
-    n = n || length(steps)
+    n = n || last_n(steps)
     %{cell: path, n: n, state: state_before(root, path, steps, lanes(root, path), n + 1)}
   end
 
@@ -213,24 +231,26 @@ defmodule Mixtape.Tools do
   """
   def try(root, path, candidate, opts \\ []) do
     steps = lines(root, cell_file(path, "steps.log"))
-    n = length(steps)
+    n = last_n(steps)
     cand = program(root, candidate)
+    begins = beginning(root, path)
     lanes = lanes(root, path)
-    outs = Map.new(wires(root, path)["out"], fn {name, %{"log" => log}} -> {name, List.to_tuple(lines(root, log))} end)
-    at = Keyword.get(opts, :swap_at, max(n - 500, div(n, 2)))
+    outs = Map.new(wires(root, path)["out"], fn {name, %{"log" => log}} -> {name, root |> numbered(log) |> then(fn {first, lines} -> {first, List.to_tuple(lines)} end)} end)
+    at = max(Keyword.get(opts, :swap_at, max(n - 500, div(n, 2))), begins)
     handed = state_before(root, path, steps, lanes, at + 1)
-    swap = replay(root, steps |> Enum.drop(at), lanes, outs, handed, cand) |> Map.put(:at, at)
-    fresh = if Keyword.get(opts, :fresh, true), do: replay(root, steps, lanes, outs, Gen.init(cand), cand)
+    swap = replay(root, Enum.filter(steps, &(&1["n"] > at)), lanes, outs, handed, cand) |> Map.put(:at, at)
+    fresh = if Keyword.get(opts, :fresh, true) and begins == 0, do: replay(root, steps, lanes, outs, Gen.init(cand), cand)
     takeover = takeover(root, path, steps, lanes, cand)
     used = Enum.uniq(swap.outputs ++ takeover.outputs ++ if(fresh, do: fresh.outputs, else: []))
     unwired = used -- Map.keys(outs)
-    %{cell: path, candidate: Gen.hash(source(root, candidate)), recorded_steps: n, takeover: takeover, swap: swap, fresh: fresh, unwired: unwired}
+    %{cell: path, candidate: Gen.hash(source(root, candidate)), recorded_steps: n - begins, begins: begins, takeover: takeover, swap: swap, fresh: fresh, unwired: unwired}
   end
 
   # Handed the state as it is now, over the last inputs that went through: does it fail?
   defp takeover(root, path, steps, lanes, cand) do
-    now = state_before(root, path, steps, lanes, length(steps) + 1)
-    recent = steps |> Enum.reject(& &1["err"]) |> Enum.take(-100)
+    now = state_before(root, path, steps, lanes, last_n(steps) + 1)
+    begins = beginning(root, path)
+    recent = steps |> Enum.filter(&(&1["n"] > begins and !&1["err"])) |> Enum.take(-100)
 
     {failures, first, names, _} =
       Enum.reduce(recent, {0, nil, [], now}, fn rec, {f, first, names, st} ->
@@ -247,7 +267,7 @@ defmodule Mixtape.Tools do
   # step that failed in the record sent nothing and changed nothing: the candidate is
   # run on it to show what it would do, and its state is not carried on from there.
   defp replay(root, steps, lanes, outs, cand_state, cand) do
-    acc0 = %{cand: cand_state, steps: 0, same: 0, failed: 0, diffs: [], first_error: nil, first_red: nil, rec_us: 0, cand_us: 0, rec_red: 0, cand_red: 0, names: [], on_failed: %{}, failed_example: nil, checked: 0, unrepeatable: nil}
+    acc0 = %{cand: cand_state, steps: 0, same: 0, failed: 0, diffs: [], first_error: nil, first_red: nil, rec_us: 0, cand_us: 0, rec_red: 0, cand_red: 0, names: [], on_failed: %{}, failed_example: nil, checked: 0, unrepeatable: nil, gone: 0}
 
     acc =
       Enum.reduce(steps, acc0, fn rec, acc ->
@@ -276,18 +296,22 @@ defmodule Mixtape.Tools do
           example = acc.failed_example || %{n: rec["n"], recorded: rec["err"], candidate: c_out}
           %{acc | names: names, on_failed: Map.update(acc.on_failed, gives, 1, &(&1 + 1)), failed_example: example}
         else
-          sent = sent(rec, outs)
           failed? = match?({:failed, _}, c_out)
-          same? = not failed? and sent == group(c_out)
+          # What it sent may be gone: the reader of a wire decides how long its lines are
+          # kept. Then there is nothing to compare with, and that is said.
+          sent = sent(rec, outs)
+          gone? = sent == nil
+          same? = not failed? and not gone? and sent == group(c_out)
 
           %{
             acc
             | cand: if(failed?, do: acc.cand, else: c_state),
               names: names,
-              steps: acc.steps + 1,
+              steps: acc.steps + if(gone? and not failed?, do: 0, else: 1),
+              gone: acc.gone + if(gone?, do: 1, else: 0),
               same: acc.same + if(same?, do: 1, else: 0),
               failed: acc.failed + if(failed?, do: 1, else: 0),
-              diffs: if(same? or failed? or length(acc.diffs) >= 3, do: acc.diffs, else: acc.diffs ++ [%{n: rec["n"], recorded: sent, candidate: group(c_out)}]),
+              diffs: if(same? or failed? or gone? or length(acc.diffs) >= 3, do: acc.diffs, else: acc.diffs ++ [%{n: rec["n"], recorded: sent, candidate: group(c_out)}]),
               first_error: acc.first_error || if(failed?, do: %{n: rec["n"], error: elem(c_out, 1), state: acc.cand}),
               first_red: acc.first_red || c_red,
               rec_us: acc.rec_us + (rec["us"] || 0),
@@ -300,6 +324,7 @@ defmodule Mixtape.Tools do
 
     %{
       steps: acc.steps,
+      not_compared: acc.gone,
       same_outputs: acc.same,
       failed: acc.failed,
       first_differences: acc.diffs,
@@ -324,10 +349,13 @@ defmodule Mixtape.Tools do
 
   # What a recorded step really sent: %{output => [body, ...]}, read from the logs.
   defp sent(rec, outs) do
-    for {name, [from, to]} <- rec["out"] || %{}, into: %{} do
-      lines = Map.get(outs, name, {})
-      {name, for(k <- from..to//1, k <= tuple_size(lines), do: elem(lines, k - 1)["body"])}
-    end
+    Enum.reduce_while(rec["out"] || %{}, %{}, fn {name, [from, to]}, acc ->
+      {first, lines} = Map.get(outs, name, {1, {}})
+
+      if from < first,
+        do: {:halt, nil},
+        else: {:cont, Map.put(acc, name, for(k <- from..to//1, k - first < tuple_size(lines), do: elem(lines, k - first)["body"]))}
+    end)
   end
 
   defp group(outs) when is_list(outs), do: Enum.group_by(outs, &hd/1, &List.last/1)
@@ -337,7 +365,7 @@ defmodule Mixtape.Tools do
   def print_try(root, path, candidate, opts \\ []) do
     r = try(root, path, candidate, opts)
     t = r.takeover
-    IO.puts("try #{r.cell}  candidate #{binary_part(r.candidate, 0, 8)}  (#{r.recorded_steps} recorded steps; nothing is sent anywhere)\n")
+    IO.puts("try #{r.cell}  candidate #{binary_part(r.candidate, 0, 8)}  (#{r.recorded_steps} recorded steps#{if r.begins > 0, do: ", from step #{r.begins + 1}: its limit keep_mb let the earlier ones go"}; nothing is sent anywhere)\n")
     IO.puts("can it take over now? handed the state as it is now#{sizes(t.state)}, over the last #{t.inputs} inputs:")
 
     if t.failed == 0 do
@@ -349,6 +377,8 @@ defmodule Mixtape.Tools do
 
     IO.puts("\nas a swap after step #{r.swap.at} (pass a step number to choose another): handed the state the Cell had there")
     describe(r.swap)
+
+    if r.begins > 0, do: IO.puts("\nfrom scratch: cannot be tried, and `mx exec --rebuild` is refused: the start of the history is gone")
 
     if r.fresh do
       IO.puts("\nfrom scratch: starting from its own init, over the whole history")
@@ -371,11 +401,18 @@ defmodule Mixtape.Tools do
             {:not_safe, "NOT safe to swap in yet: it writes to #{Enum.map_join(r.unwired, ", ", &"`#{&1}`")}, which #{r.cell} does not have. A step that writes to a missing output fails. Add it first: mx tap #{r.cell} #{hd(r.unwired)}   (or mx wire to another Cell)."}
 
           t.failed > 0 ->
-            {:not_safe, "NOT safe to swap in: it cannot take over the state the Cell has now (it failed on #{t.failed} of the last #{t.inputs} inputs). Either give it a step clause that accepts that state and converts it, or swap it in with `mx exec #{r.cell} <file> --rebuild` so it builds its own state from the whole history" <>
-              if(r.fresh && r.fresh.failed == 0, do: " (from scratch it never failed, so a rebuild would work).", else: ".")}
+            {:not_safe, "NOT safe to swap in: it cannot take over the state the Cell has now (it failed on #{t.failed} of the last #{t.inputs} inputs). Either give it a step clause that accepts that state and converts it, " <>
+              cond do
+                r.begins > 0 -> "or take the old program back (a rebuild needs the whole history, and its start is gone)."
+                r.fresh && r.fresh.failed == 0 -> "or swap it in with `mx exec #{r.cell} <file> --rebuild` so it builds its own state from the whole history (from scratch it never failed, so a rebuild would work)."
+                true -> "or swap it in with `mx exec #{r.cell} <file> --rebuild` so it builds its own state from the whole history."
+              end}
 
           r.swap.failed > 0 ->
             {:changes, "it can take over the state as it is now (no failure on the last #{t.inputs} inputs), but handed the state at step #{r.swap.at} it failed on #{r.swap.failed} recorded inputs: it depends on the exact state it is given. Safe to swap in now only if that is on purpose."}
+
+          r.swap.steps == 0 and r.swap.not_compared > 0 ->
+            {:changes, "it takes over the state as it is now without failing, but what the Cell sent is no longer kept by whoever reads it, so its outputs cannot be compared." <> note}
 
           r.swap.steps == 0 ->
             {:changes, "it takes over the state as it is now without failing, but nothing was recorded after step #{r.swap.at} to compare outputs with: pass an earlier step." <> note}
@@ -395,6 +432,7 @@ defmodule Mixtape.Tools do
 
   defp describe(r) do
     IO.puts("  same outputs on #{r.same_outputs} of #{r.steps} steps that succeeded in the record" <> if(r.failed > 0, do: "; the candidate FAILED on #{r.failed}", else: ""))
+    if r.not_compared > 0, do: IO.puts("  not compared on #{r.not_compared} more: what the Cell sent then is no longer kept")
 
     if r.steps > 1 and r.failed < r.steps do
       rest = r.steps - 1
@@ -483,9 +521,10 @@ defmodule Mixtape.Tools do
 
     inputs =
       for {name, %{"log" => log} = spec} <- w["in"], spec["follow"] != true, into: %{} do
-        total = length(lines(root, log))
-        seen = for seq <- 1..total//1, do: {seq, Map.get(counts, [name, seq], 0), MapSet.member?(failed, [name, seq])}
-        read = steps |> Enum.filter(&(hd(&1["in"]) == name)) |> Enum.map(&List.last(&1["in"])) |> Enum.max(fn -> 0 end)
+        total = total(root, log)
+        first = Mixtape.Segments.first(Path.join(root, log))
+        seen = for seq <- first..total//1, do: {seq, Map.get(counts, [name, seq], 0), MapSet.member?(failed, [name, seq])}
+        read = steps |> Enum.filter(&(hd(&1["in"]) == name)) |> Enum.map(&List.last(&1["in"])) |> Enum.max(fn -> 0 end) |> max(first - 1)
 
         {name,
          %{
@@ -494,7 +533,8 @@ defmodule Mixtape.Tools do
            more_than_once: for({seq, c, _} <- seen, c > 1, do: seq),
            failed_never_through: Enum.count(seen, fn {seq, c, f} -> c == 0 and f and seq <= read end),
            unread: total - read
-         }}
+         }
+         |> then(&if(first > 1, do: Map.put(&1, :first, first), else: &1))}
       end
 
     outputs =
@@ -514,6 +554,7 @@ defmodule Mixtape.Tools do
 
     for {name, i} <- a.inputs do
       IO.puts("  in [#{name}]  #{i.lines} lines: #{i.once} went through once, #{i.failed_never_through} failed and never got through, #{i.unread} unread" <>
+        if(i[:first], do: " (lines before #{i.first} are no longer kept, and not counted)", else: "") <>
         if(i.more_than_once != [], do: ", MORE THAN ONCE: lines #{inspect(Enum.take(i.more_than_once, 10))}", else: ""))
     end
 
@@ -567,7 +608,7 @@ defmodule Mixtape.Tools do
   """
   def trace(root, id) do
     all =
-      for path <- cells(root), w = wires(root, path), {wire, %{"log" => log} = spec} <- w["in"], spec["follow"] != true, {line, seq} <- Enum.with_index(lines(root, log), 1) do
+      for path <- cells(root), w = wires(root, path), {wire, %{"log" => log} = spec} <- w["in"], spec["follow"] != true, {first, kept} = numbered(root, log), {line, seq} <- Enum.with_index(kept, first) do
         {path, w, wire, seq, line}
       end
 
@@ -593,7 +634,7 @@ defmodule Mixtape.Tools do
 
   defp hop(root, path, w, wire, seq, line, rec) do
     sent =
-      for {name, [from, to]} <- rec["out"] || %{}, out = w["out"][name], {sent, k} <- Enum.with_index(Enum.slice(lines(root, out["log"]), (from - 1)..(to - 1)//1), from) do
+      for {name, [from, to]} <- rec["out"] || %{}, out = w["out"][name], {sent, k} <- Enum.with_index(span(root, out["log"], from, to) || [], from) do
         %{output: name, to: out["to"] || out["log"], line: k, body: sent["body"]}
       end
 
@@ -627,16 +668,16 @@ defmodule Mixtape.Tools do
   @doc false
   def state_before(root, path, steps, lanes, first) do
     dir = Path.join(root, Path.dirname(cell_file(path, "x")))
-    n = dir |> Mixtape.Kernel.checkpoints() |> Enum.filter(&(&1 < first)) |> Enum.max()
-    ck = dir |> Path.join("state.#{n}") |> File.read!() |> :erlang.binary_to_term()
-    points = case File.read(Path.join(dir, "rebuilds")), do: ({:ok, d} -> JSON.decode!(d); _ -> [])
+    n = dir |> Mixtape.Kernel.checkpoints() |> Enum.filter(&(&1 < first)) |> Enum.max(fn -> nil end)
+    n || raise ArgumentError, "step #{first} of #{path} is before the start of its history: its limit keep_mb let everything up to step #{beginning(root, path)} go"
+    ck = Mixtape.Kernel.read_checkpoint(dir, n)
+    points = Mixtape.Kernel.rebuilds(dir)
 
     # Steps after the checkpoint, each with the program that ran it, and any rebuild
     # recorded on the way done again at the same place (see Cell.rebuild).
     {state, applied} =
       steps
-      |> Enum.drop(n)
-      |> Enum.take(first - 1 - n)
+      |> Enum.filter(&(&1["n"] > n and &1["n"] < first))
       |> Enum.reduce({ck.state, Map.get(ck, :applied, 0)}, fn rec, acc ->
         {state, applied} = rebuilt(root, steps, lanes, points, acc, rec["n"] - 1)
         if rec["err"], do: {state, applied}, else: {elem(run(root, program(root, rec["g"]), state, input(lanes, rec), rec), 1), applied}
@@ -653,7 +694,7 @@ defmodule Mixtape.Tools do
 
         state =
           steps
-          |> Enum.take(at)
+          |> Enum.take_while(&(&1["n"] <= at))
           |> Enum.reject(& &1["err"])
           |> Enum.reduce(Gen.init(mod), fn rec, st ->
             case run(root, mod, st, input(lanes, rec), rec) do
@@ -671,13 +712,17 @@ defmodule Mixtape.Tools do
 
   @doc false
   def lanes(root, path) do
-    Map.new(wires(root, path)["in"], fn {name, %{"log" => log}} -> {name, {log, List.to_tuple(lines(root, log))}} end)
+    Map.new(wires(root, path)["in"], fn {name, %{"log" => log}} -> {name, root |> numbered(log) |> then(fn {first, lines} -> {log, first, List.to_tuple(lines)} end)} end)
   end
+
+  @doc "The step a Cell's history begins after: 0, or a later checkpoint if `keep_mb` let the start go."
+  def beginning(root, path), do: root |> Path.join(Path.dirname(cell_file(path, "x"))) |> Mixtape.Kernel.checkpoints() |> Enum.min()
 
   @doc false
   def input(lanes, %{"in" => [wire, seq]}) do
-    {log, lines} = lanes[wire]
-    Mixtape.Log.envelope(elem(lines, seq - 1), log, seq)
+    {log, first, lines} = lanes[wire]
+    if seq < first, do: raise(ArgumentError, "line #{seq} of input #{wire} is no longer kept: the limit keep_mb let it go")
+    Mixtape.Log.envelope(elem(lines, seq - first), log, seq)
   end
 
   defp run(root, mod, state, env, rec) do

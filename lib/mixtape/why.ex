@@ -242,7 +242,7 @@ defmodule Mixtape.Why do
   """
   def step(root, path, n, opts \\ []) do
     steps = Tools.lines(root, Tools.cell_file(path, "steps.log"))
-    rec = Enum.at(steps, n - 1) || raise ArgumentError, "#{path} has #{length(steps)} steps, no step #{n}"
+    rec = Enum.find(steps, &(&1["n"] == n)) || raise ArgumentError, "#{path} has steps #{List.first(steps, %{})["n"]} to #{List.last(steps, %{})["n"]}, no step #{n}"
     source_file = Path.join([root, "gen", rec["g"] <> ".ex"])
     base = %{cell: path, n: n, gen: rec["g"], input: rec["in"], recorded_error: rec["err"], recorded_us: rec["us"], recorded_reductions: rec["red"]}
 
@@ -293,7 +293,7 @@ defmodule Mixtape.Why do
       outs = (root |> Path.join(Tools.cell_file(path, "wires")) |> File.read!() |> JSON.decode!())["out"]
 
       answers =
-        for {name, [from, to]} <- rec["out"] || %{}, out = outs[name], line <- Enum.slice(Tools.lines(root, out["log"]), (from - 1)..(to - 1)//1) do
+        for {name, [from, to]} <- rec["out"] || %{}, out = outs[name], line <- Tools.span(root, out["log"], from, to) || [] do
           Map.delete(line["body"], "re")
         end
 
@@ -318,13 +318,10 @@ defmodule Mixtape.Why do
   defp same?(root, path, rec, plain) do
     wires = root |> Path.join(Tools.cell_file(path, "wires")) |> File.read!() |> JSON.decode!()
 
-    sent =
-      for {name, [from, to]} <- rec["out"], into: %{} do
-        {name, wires["out"][name]["log"] |> then(&Tools.lines(root, &1)) |> Enum.slice((from - 1)..(to - 1)//1) |> Enum.map(& &1["body"])}
-      end
-
+    # A line its reader no longer keeps cannot be compared; the others still are.
+    sent = for {name, [from, to]} <- rec["out"], lines = Tools.span(root, wires["out"][name]["log"], from, to), into: %{}, do: {name, Enum.map(lines, & &1["body"])}
     now = Enum.group_by(outputs(plain), &hd/1, &List.last/1)
-    error(plain) == nil and sent == now
+    error(plain) == nil and Map.keys(rec["out"]) == Map.keys(now) and sent == Map.take(now, Map.keys(sent))
   end
 
   defp compile(hash, source) do

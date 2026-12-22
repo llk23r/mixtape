@@ -41,6 +41,14 @@ What an outside program is set up with is the limit `env`: its parent gives it, 
 8. **The edge always answers.** Every request to an outside program gets exactly one reply, carrying the request: its result, its failure, or "no answer in time". The world cannot be replayed, so an answered request is never run again; one whose answer was lost is asked again under the same id.
 9. **Mechanism, not policy.** The kernel runs, records, limits and kills. Deciding what to do about a failure belongs to ordinary Cells and tools that read the logs.
 
+## Forgetting
+
+A log is append-only, but it does not have to be for ever. `keep_mb` bounds a Cell's history, and one rule makes that safe and useful: **a history begins at a checkpoint.** To forget is to move the beginning to a later checkpoint and drop the sealed files wholly before it (`Mixtape.Forget`).
+
+- The beginning never passes the Cell's **anchor**: the newest checkpoint that is on disk with everything it counts. A busy Cell writes several checkpoints between two flushes, so the newest few can all be ahead of the disk. With the whole history to fall back on that did not matter; without it, it is the difference between recovering and not.
+- A log belongs to the Cell whose directory it is in, and that Cell's limit decides. Whoever writes or follows it can only hold it back, up to what they need for their own recovery.
+- Sealing is one rename, after the commit that covers the file, and the name holds the line numbers. So there is no index that could disagree, and a boot has only the open files to bring back to the cut: how long it takes no longer depends on how long the system has run.
+
 ## Choosing what to do next
 
 The whole is this journey: an agent builds a real app on Mixtape, runs it, and when something is slow or broken, finds where, sees why, fixes it while it runs, and proves the fix.
@@ -55,7 +63,7 @@ The real app is **ujl-manager** (not public yet), which keeps a product's journe
 
 ## Working on Mixtape
 
-`bin/guards` runs every guard under a time and memory limit (about 30 s). Each guard ships with a mutant that makes it fail; when you add a guard, check that it can fail.
+`bin/guards` runs every guard under a time and memory limit (about a minute). Each guard ships with a mutant that makes it fail; when you add a guard, check that it can fail.
 
 ## What is not a primitive
 
@@ -66,7 +74,7 @@ The real app is **ujl-manager** (not public yet), which keeps a product's journe
 ```
 cells/shop/totals/
   gen          hash of its current program
-  limits       time_ms, heap_mb, attempts, ckpt, chaos, stay, env
+  limits       time_ms, heap_mb, attempts, ckpt, keep_mb, chaos, stay, env
   wires        named inputs and outputs, and the log behind each
   state.N      checkpoint after step N
   steps.log    one line per step: input, program, cost, outputs
@@ -89,5 +97,5 @@ cells/shop/totals/
 - **One delay per wire.** The delay is set when the wire is made, and cannot be changed after. A Cell that needs two different waits has two wires, or counts rounds of one.
 - **After a crash of the VM, an outside program can be left running.** A killed Cell's program is ended; a dead VM's is not.
 - **A step costs about 30 to 55 microseconds** on a busy Mac, measured; the program's own share was 0.5. Most of it is JSON and the checkpoint file. Fine for most work, slow for a hot path.
-- **Old lines of a big log are read by scanning the file from its start.** It needs a line index.
-- **Logs and kept files only grow.** Trimming old segments, and dropping files no line names any more, are not built.
+- **An old line is read by scanning its file from the start.** A sealed file is 8 MB at most, so this no longer grows with the log.
+- **Kept files only grow.** Dropping files no line names any more is not built. (Logs are bounded by `keep_mb`.)

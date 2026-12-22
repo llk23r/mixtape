@@ -12,18 +12,19 @@ defmodule Mixtape.Kernel do
   A Cell's directory:
 
       gen          the hash of its current program
-      limits       time_ms, heap_mb, attempts, ckpt, chaos, stay, env
+      limits       time_ms, heap_mb, attempts, ckpt, keep_mb, chaos, stay, env
       wires        its named inputs and outputs, and the log each one is bound to
       state.N      checkpoint after step N
       steps.log    one line per step: input, program, cost, outputs
       events.log   deaths, recoveries, failed steps, program swaps
       ctl.log      every control command it was given
       in/NAME.log  the lines waiting on, and already read from, input NAME
+      *.log.A-B    lines A to B of a log, sealed (see Mixtape.Segments)
       files/       where an outside program puts what it makes (screenshots, downloads)
   """
   use GenServer
 
-  alias Mixtape.{Cell, Gen, Log}
+  alias Mixtape.{Cell, Forget, Gen, Log}
 
   @slots 9
   @started 1
@@ -70,11 +71,17 @@ defmodule Mixtape.Kernel do
     :ok
   end
 
-  def write_checkpoint(dir, %{n: n} = ck) do
-    write_atomic(Path.join(dir, "state.#{n}"), :erlang.term_to_binary(ck))
-    # Three are kept: after a crash the newest may not be usable (see Cell.recover).
-    for k <- dir |> checkpoints() |> Enum.reject(&(&1 == 0)) |> Enum.sort(:desc) |> Enum.drop(3), do: File.rm(Path.join(dir, "state.#{k}"))
-    :ok
+  @doc "Write a checkpoint. Which older ones stay is the Cell's to say (`Cell.checkpoint`)."
+  def write_checkpoint(dir, %{n: n} = ck), do: write_atomic(Path.join(dir, "state.#{n}"), :erlang.term_to_binary(ck))
+
+  def read_checkpoint(dir, n), do: dir |> Path.join("state.#{n}") |> File.read!() |> :erlang.binary_to_term()
+
+  @doc "The rebuilds a Cell was asked for, each with its program and step (`at`, nil until it is done)."
+  def rebuilds(dir) do
+    case File.read(Path.join(dir, "rebuilds")) do
+      {:ok, data} -> JSON.decode!(data)
+      _ -> []
+    end
   end
 
   @doc "The step numbers a Cell has a checkpoint for. A half-written file left by a kill is not one."
@@ -112,6 +119,8 @@ defmodule Mixtape.Kernel do
     :ets.new(:mx_logs, [:named_table, :public, :set, read_concurrency: true])
     :ets.new(:mx_cells, [:named_table, :public, :set, read_concurrency: true])
     :ets.new(:mx_follow, [:named_table, :public, :bag, read_concurrency: true])
+    :ets.new(:mx_keep, [:named_table, :public, :set, read_concurrency: true])
+    if File.exists?(Path.join(root, "limits")), do: Forget.limit("/", read_json(Path.join(root, "limits")))
 
     clean = Path.join(root, "clean")
     existing = find_cells(Path.join(root, "cells"), "")
@@ -143,6 +152,7 @@ defmodule Mixtape.Kernel do
 
   defp register(path) do
     :ets.insert(:mx_cells, {path, nil, :atomics.new(@slots, signed: true), :running})
+    Forget.limit(path, config(path).limits)
     path
   end
 
@@ -184,9 +194,11 @@ defmodule Mixtape.Kernel do
         file = Log.file(path)
         File.mkdir_p!(Path.dirname(file))
         unless File.exists?(file), do: File.touch!(file)
-        lines = file |> File.stream!() |> Enum.count()
-        ref = :atomics.new(7, signed: true)
-        for slot <- 1..3, do: :atomics.put(ref, slot, lines)
+        lines = Log.count(file)
+        ref = :atomics.new(9, signed: true)
+        for slot <- [1, 2, 3, 6], do: :atomics.put(ref, slot, lines)
+        :atomics.put(ref, 8, Mixtape.Segments.first(file) - 1)
+        :atomics.put(ref, 9, Mixtape.Segments.base(file))
         :ets.insert(:mx_logs, {path, st.next_log, ref})
         {%Log{id: st.next_log, ref: ref, path: path}, %{st | next_log: st.next_log + 1}}
     end
@@ -253,7 +265,7 @@ defmodule Mixtape.Kernel do
       not Gen.exists?(hash) ->
         {:reply, {:error, "no generation #{hash}"}, st}
 
-      problem = Mixtape.Exec.env_problem(limits["env"]) ->
+      problem = Mixtape.Exec.env_problem(limits["env"]) || Forget.problem(limits) ->
         {:reply, {:error, problem}, st}
 
       true ->
@@ -379,6 +391,18 @@ defmodule Mixtape.Kernel do
     end
   end
 
+  # The system's own limits: `keep_mb`, for its events and for every Cell without one.
+  def handle_call({:ctl, "/", %{"op" => "limits", "set" => set}}, _from, st) do
+    if problem = Forget.problem(set) || if(Map.keys(set) -- ["keep_mb"] != [], do: "the system has one limit of its own: keep_mb") do
+      {:reply, {:error, problem}, st}
+    else
+      st = note(st, %{"ev" => "limits", "set" => set})
+      write_json(Path.join(root(), "limits"), set)
+      Forget.limit("/", set)
+      {:reply, :ok, st}
+    end
+  end
+
   # Control. Every command is written to the Cell's ctl.log before it takes effect.
   def handle_call({:ctl, path, %{"op" => op} = cmd}, _from, st) do
     if exists?(path) do
@@ -394,26 +418,30 @@ defmodule Mixtape.Kernel do
             # With rebuild, the new program will build its own state from the history.
             # The ask is written down first, so a Cell that dies before doing it does it
             # when it starts again.
-            if cmd["rebuild"] do
-              file = Path.join(dir(path), "rebuilds")
-              points = if File.exists?(file), do: file |> File.read!() |> JSON.decode!(), else: []
-              write_json(file, points ++ [%{"gen" => gen, "at" => nil}])
-            end
+            file = Path.join(dir(path), "rebuilds")
+            points = rebuilds(dir(path))
+            if cmd["rebuild"], do: write_json(file, points ++ [%{"gen" => gen, "at" => nil}])
 
-            write_atomic(Path.join(dir(path), "gen"), gen <> "\n")
-            reload(path)
-            wake(path)
-            {:reply, :ok, st}
+            if cmd["rebuild"] && not Forget.whole?(path) do
+              write_json(file, points)
+              {:reply, {:error, "#{path} cannot be rebuilt: its limit keep_mb has let the start of its history go. Give the new program a step clause that takes over the state it has, and swap it in without --rebuild."}, st}
+            else
+              write_atomic(Path.join(dir(path), "gen"), gen <> "\n")
+              reload(path)
+              wake(path)
+              {:reply, :ok, st}
+            end
           else
             {:reply, {:error, "no generation #{cmd["gen"]}"}, st}
           end
 
         "limits" ->
-          if problem = Mixtape.Exec.env_problem(cmd["set"]["env"]) do
+          if problem = Mixtape.Exec.env_problem(cmd["set"]["env"]) || Forget.problem(cmd["set"]) do
             {:reply, {:error, problem}, st}
           else
             file = Path.join(dir(path), "limits")
             write_json(file, Map.merge(read_json(file), cmd["set"]))
+            Forget.limit(path, read_json(file))
             kill(path)
             {:reply, :ok, st}
           end

@@ -344,6 +344,11 @@ defmodule Mixtape.KernelTest do
   esac
   '''
 
+  defp pids(what) do
+    {out, _} = System.cmd("pgrep", ["-xf", what])
+    String.split(out)
+  end
+
   defp running?(marker), do: match?({_, 0}, System.cmd("pgrep", ["-f", marker]))
 
   test "an outside program always answers: its result, its failure, or its silence, each carrying the request" do
@@ -397,9 +402,12 @@ defmodule Mixtape.KernelTest do
     send!("/x/w", "ask", %{"i" => 4, "stuck" => true})
 
     for _ <- 1..2 do
-      wait_until("the program to be running", 10_000, fn -> running?("sleep 319") end)
+      wait_until("the program to be running", 10_000, fn -> pids("sleep 319") != [] end)
+      # That very process: the Cell starts another within milliseconds.
+      [pid] = pids("sleep 319")
       :ok = Mixtape.ctl("/x/w", %{"op" => "kill"})
-      wait_until("the program to be ended", 5_000, fn -> not running?("sleep 319") end)
+      wait_until("the program to be ended", 5_000, fn -> pid not in pids("sleep 319") end)
+      wait_until("the Cell to have died", 5_000, fn -> :atomics.get(Mixtape.Kernel.slots("/x/w"), 6) > 0 or Mixtape.n("/x/w") == 4 end)
     end
 
     wait_until("the stuck request to be answered", 10_000, fn -> Mixtape.n("/x/w") == 4 end)

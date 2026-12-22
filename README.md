@@ -135,6 +135,22 @@ An outside program is any script starting with `#!`. It is how a Cell touches th
 - **`mx send` answers once its line is safe.** A program writing to the door directly can send many lines, then `{"op":"sync"}`: when that answers, all of them are safe.
 - **A power cut** is not covered yet: files are written without fsync.
 
+## Running for months: how much history to keep
+
+Everything is kept unless you say otherwise, so a busy system fills its disk in time. Say how much history is enough:
+
+```
+mx limits / '{"keep_mb": 200}'              every Cell keeps about 200 MB of its own, and the system's events 200 MB
+mx limits /shop/totals '{"keep_mb": 1000}'  this one keeps more; null keeps everything
+```
+
+- **What goes** is the oldest history: steps, inputs and events, a piece of about a sixteenth of the limit at a time. The Cell's state is never touched, and numbers never start again.
+- **What is left still works.** A Cell's history begins at a checkpoint, so `mx why`, `mx state` and `mx try` work on every step after it. `mx top` counts deaths and failures over what is kept.
+- **What you give up**: `--rebuild` and the "from scratch" part of `mx try` need the whole history and are refused once its start is gone; a failed line that has gone cannot be retried (event `retry_gone`). An output line is kept by the Cell that reads it, so `mx try` cannot compare a step whose output has gone, and says how many.
+- **What is never dropped**: a line somebody has not read yet, and anything a recovery would need. If that keeps a Cell well over its limit, the event `over_keep` names who is holding it.
+- It is looked at once a second, so a Cell that writes very fast runs over by about a second's writing.
+- Files in `kept/` and programs in `gen/` do not count and are not dropped yet.
+
 ## Reading a line
 
 Every line a Cell is sent or sends is one JSON object:
@@ -158,7 +174,7 @@ Everything is a file, so `ls`, `cat`, `tail -f`, `grep` and `jq` work. A Cell is
 cells/shop/totals/
   gen          the hash of its current program; the program itself is gen/<hash>.ex (or .cmd) under the root
   limits       time_ms: a step past this is killed; heap_mb; attempts: kills before a line is set aside (3);
-               ckpt: steps between checkpoints (64); check_first, check_every: the steps run twice (100, 100);
+               ckpt: steps between checkpoints (64); keep_mb: history to keep (all); check_first, check_every: the steps run twice (100, 100);
                for an outside program, stay: keep it running; env: its settings
   wires        its inputs and outputs, and the log behind each
   steps.log    one line per step: n, the input it read, the program, us (time), red (work), outputs or err
@@ -169,7 +185,9 @@ cells/shop/totals/
   state.N      checkpoint after step N. This one is binary: use mx state
 ```
 
-At the root: `gen/` holds every program, `kept/` every kept file, `cut` says how far each log is safe, `events.log` records every Cell's events and, after a crash, which lines of which logs were dropped (`unclean_shutdown`), `door` names the socket.
+A long log is in more than one file: `steps.log` holds the newest lines, and `steps.log.1-9000` lines 1 to 9000 (sealed at 8 MB, sooner under a small `keep_mb`). `mx steps`, `events` and `ctl` read across them. Follow one by hand with `tail -F`, not `tail -f`.
+
+At the root: `gen/` holds every program, `kept/` every kept file, `cut` says how far each log is safe, `events.log` records every Cell's events and, after a crash, which lines of which logs were dropped (`unclean_shutdown`), `door` names the socket, `limits` holds the system's own `keep_mb`.
 
 In `mx top`, RED is reductions per step: the VM's unit of work, about one function call. Unlike wall time it does not move with machine load, so it is the number to compare.
 

@@ -18,7 +18,7 @@ defmodule Mixtape.Cell do
   step cost.
   """
 
-  alias Mixtape.{Gen, Log}
+  alias Mixtape.{Forget, Gen, Log}
   alias Mixtape.Kernel, as: K
 
   # Slots of one Cell. The kernel owns them, so they outlive the Cell's process.
@@ -31,7 +31,7 @@ defmodule Mixtape.Cell do
   @n 7
   @well 8
 
-  defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, rr: 0, since: 0, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0]
+  defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, rr: 0, since: 0, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0, cks: [], anchor: nil, again: [], marks: [], sealed: nil]
 
   @doc false
   def run(path) do
@@ -70,18 +70,21 @@ defmodule Mixtape.Cell do
 
   # Load the last checkpoint, then run the recorded steps again, in recorded order.
   defp recover(st) do
-    ck = latest_checkpoint(st)
+    {ck, cks} = checkpoints(st)
+    # Retries among the steps this recovery need not run again, but an older one would.
+    again = for i <- (List.last(cks).n + 1)..ck.n//1, rec = Log.term(Log.read(st.steps, i)), rec["retry"], [name, seq] = rec["in"], do: {i, name, seq}
+    st = %{st | cks: cks, again: again, marks: Enum.filter(K.checkpoints(st.dir), &(&1 <= ck.n))}
     st = Enum.reduce(Tuple.to_list(st.ins), st, fn input, st -> advance(st, input, Map.get(ck.cur, elem(input, 0), 0)) end)
     st = %{st | n: ck.n, state: ck.state, pos: ck.pos, since: 0, redone: Map.get(ck, :redone, MapSet.new()), applied: Map.get(ck, :applied, 0)}
     last = Log.len(st.steps)
-    points = rebuilds(st.dir)
+    points = K.rebuilds(st.dir)
     st = Enum.reduce((ck.n + 1)..last//1, st, fn i, st -> st |> apply_rebuilds(points, i - 1) |> then(&rerun(i, &1)) end)
     st = apply_rebuilds(st, points, last)
     # A rebuild asked for but not yet done (the Cell died first) is done now.
     st = if Enum.at(points, st.applied) && Enum.at(points, st.applied)["at"] == nil, do: rebuild(st, points), else: st
     :atomics.put(st.slots, @n, st.n)
     if last > ck.n, do: K.event(st.path, %{"ev" => "recovered", "from" => ck.n, "reran" => last - ck.n})
-    st
+    drop_anchor(st)
   end
 
   defp rerun(i, st) do
@@ -121,6 +124,7 @@ defmodule Mixtape.Cell do
 
     st = advance(st, input, seq)
     st = if rec["retry"] && !rec["err"], do: %{st | redone: MapSet.put(st.redone, [name, seq])}, else: st
+    st = if rec["retry"], do: %{st | again: [{i, name, seq} | st.again]}, else: st
     # Checkpoint while re-running too. Without it a Cell killed faster than it can
     # recover would re-run a longer stretch every time and never catch up.
     checkpoint_if_due(%{st | n: i, since: st.since + 1})
@@ -178,18 +182,31 @@ defmodule Mixtape.Cell do
   # output it counts must already be on its wire. After a crash of the whole VM the
   # newest one may count outputs that did not reach the disk: then take an older
   # one. The first, state.0, counts none.
-  defp latest_checkpoint(st) do
+  #
+  # Returns it, and what it and the older ones count, down to the first that a crash of
+  # the whole VM could not take away.
+  defp checkpoints(st) do
     have = Log.len(st.steps)
 
-    st.dir
-    |> K.checkpoints()
-    |> Enum.filter(&(&1 <= have))
-    |> Enum.sort(:desc)
-    |> Enum.find_value(fn n ->
-      ck = st.dir |> Path.join("state.#{n}") |> File.read!() |> :erlang.binary_to_term()
-      if Enum.all?(ck.pos, fn {out, p} -> st.outs[out] == nil or Log.len(st.outs[out].log) >= p end), do: ck
-    end)
+    found =
+      st.dir
+      |> K.checkpoints()
+      |> Enum.filter(&(&1 <= have))
+      |> Enum.sort(:desc)
+      |> Stream.map(&K.read_checkpoint(st.dir, &1))
+      |> Stream.filter(&there?(st, &1, fn log -> Log.len(log) end))
+      |> Enum.reduce_while([], fn ck, acc -> if(safe?(st, ck), do: {:halt, [ck | acc]}, else: {:cont, [ck | acc]}) end)
+      |> Enum.reverse()
+
+    {hd(found), Enum.map(found, &counts/1)}
   end
+
+  defp counts(ck), do: %{n: ck.n, pos: ck.pos, cur: ck.cur, applied: Map.get(ck, :applied, 0)}
+
+  # Is everything a checkpoint counts there: on the wires, or (safe) on disk in a
+  # committed cut?
+  defp there?(st, ck, reach), do: ck.n <= reach.(st.steps) and Enum.all?(ck.pos, fn {out, p} -> st.outs[out] == nil or reach.(st.outs[out].log) >= p end)
+  defp safe?(st, ck), do: there?(st, ck, fn log -> Log.committed(log) end)
 
   # ---------------------------------------------------------------------- loop
 
@@ -242,7 +259,7 @@ defmodule Mixtape.Cell do
     st = configure(st)
 
     if st.gen != old do
-      points = rebuilds(st.dir)
+      points = K.rebuilds(st.dir)
 
       case Enum.at(points, st.applied) do
         %{"gen" => gen, "at" => nil} when gen == st.gen ->
@@ -264,18 +281,25 @@ defmodule Mixtape.Cell do
     wanted =
       case cmd do
         %{"steps" => steps} when is_list(steps) -> steps
-        %{"failed_since" => since} -> (since + 1)..st.n//1
+        %{"failed_since" => since} -> max(since + 1, Log.first(st.steps))..st.n//1
         _ -> []
       end
 
     queued = MapSet.new(st.retry, fn {name, seq, _} -> [name, seq] end)
 
+    kept = for n <- wanted, is_integer(n) and n >= 1 and n <= st.n, line = Log.read(st.steps, n), do: {n, Log.term(line)}
+
     found =
-      for n <- wanted, n >= 1 and n <= st.n, rec = Log.term(Log.read(st.steps, n)), rec["err"], [name, seq] = rec["in"],
+      for {n, rec} <- kept, rec["err"], [name, seq] = rec["in"],
           input(st, name) != nil, not MapSet.member?(st.redone, [name, seq]), not MapSet.member?(queued, [name, seq]), uniq: true do
         {name, seq, n}
       end
 
+    # The lines are held from here on. One that was let go before this cannot be retried.
+    gone = if found == [], do: [], else: Forget.hold(st.path, for({name, seq, _} <- found, not followed?(st, name), do: {name, seq}))
+    {lost, found} = Enum.split_with(found, fn {name, seq, _} -> {name, seq} in gone or Log.read(elem(input(st, name), 1), seq) == nil end)
+    lost = Enum.map(lost, &elem(&1, 2)) ++ for(n <- wanted, is_integer(n) and n >= 1 and n < Log.first(st.steps), do: n)
+    if lost != [], do: K.event(st.path, %{"ev" => "retry_gone", "steps" => lost, "why" => "keep_mb has let these lines go"})
     if found != [], do: K.event(st.path, %{"ev" => "retrying", "steps" => Enum.map(found, &elem(&1, 2))})
     %{st | retry: st.retry ++ found}
   end
@@ -330,13 +354,6 @@ defmodule Mixtape.Cell do
         end
       end
     end)
-  end
-
-  defp rebuilds(dir) do
-    case File.read(Path.join(dir, "rebuilds")) do
-      {:ok, data} -> JSON.decode!(data)
-      _ -> []
-    end
   end
 
   # Fair merge: the input set aside for a retry first, then round robin over the
@@ -394,7 +411,9 @@ defmodule Mixtape.Cell do
   # with the log, where its writer and the Flusher can see it. A followed log's
   # position is this Cell's own.
   defp done(_st, {_name, log, false}), do: Log.consumed(log)
-  defp done(st, {name, _log, true}), do: Map.get(st.fpos, name, 0)
+  # A log followed from now on may have let its first lines go: begin at what it has.
+  defp done(st, {name, log, true}), do: Map.get_lazy(st.fpos, name, fn -> Log.first(log) - 1 end)
+  defp followed?(st, name), do: st |> input(name) |> elem(2)
 
   defp advance(st, {_name, log, false}, seq) do
     Log.consume(log, seq)
@@ -470,11 +489,14 @@ defmodule Mixtape.Cell do
       chaos(st)
       write_outputs(st, lines)
       redone = if st.retry_of, do: MapSet.put(st.redone, [name, seq]), else: st.redone
-      %{st | state: state, pos: pos, redone: redone}
+      %{st | state: state, pos: pos, redone: redone, again: again(st, n, name, seq)}
     else
       {:error, why} -> fail(st, n, name, seq, now, us, red, why)
     end
   end
+
+  defp again(%{retry_of: nil} = st, _n, _name, _seq), do: st.again
+  defp again(st, n, name, seq), do: [{n, name, seq} | st.again]
 
   # A Cell is the only reader of a wire to itself, so waiting for room on one would
   # wait for ever. The step fails instead, on the record, before anything is written.
@@ -506,7 +528,7 @@ defmodule Mixtape.Cell do
     Log.append(st.steps, Log.line(rec))
     # The record keeps the whole error; the event, read by people and watchers, its first line.
     K.event(st.path, %{"ev" => "step_failed", "n" => n, "in" => [name, seq], "err" => why |> String.split("\n") |> hd() |> String.slice(0, 300)})
-    st
+    %{st | again: again(st, n, name, seq)}
   end
 
   @doc false
@@ -623,10 +645,54 @@ defmodule Mixtape.Cell do
 
   defp wait_for_room(_wire, _p), do: :ok
 
+  # Which checkpoints stay on disk:
+  #
+  # - the anchor: the newest that is safe, on disk with everything it counts. A busy Cell
+  #   can write many between two flushes, so the newest few may all be ahead of the disk;
+  # - the oldest of those not safe yet, which is the next anchor, and the newest three;
+  # - state.0, or whichever one the history begins at (`Mixtape.Forget`);
+  # - for a Cell with a limit on its history, one each time a file of its steps or
+  #   inputs was sealed: the marks, places it can begin at later.
   defp checkpoint(st) do
     cur = Map.new(Tuple.to_list(st.ins), fn input -> {elem(input, 0), done(st, input)} end)
-    K.write_checkpoint(st.dir, %{n: st.n, state: st.state, pos: st.pos, cur: cur, redone: st.redone, applied: st.applied})
-    %{st | since: 0}
+    ck = %{n: st.n, state: st.state, pos: st.pos, cur: cur, redone: st.redone, applied: st.applied}
+    K.write_checkpoint(st.dir, ck)
+    st = drop_anchor(%{st | since: 0, cks: [counts(ck) | Enum.reject(st.cks, &(&1.n == ck.n))]})
+
+    waiting = Enum.take_while(st.cks, &(st.anchor == nil or &1.n > st.anchor.n))
+    cks = Enum.uniq(Enum.take(st.cks, 3) ++ Enum.take(waiting, -1) ++ List.wrap(st.anchor))
+    on_disk = st.dir |> K.checkpoints() |> Enum.sort()
+    st = mark(st, on_disk)
+    keep = Enum.map(cks, & &1.n) ++ Enum.take(on_disk, 1) ++ st.marks
+    for n <- on_disk -- keep, do: File.rm(Path.join(st.dir, "state.#{n}"))
+    %{st | cks: cks}
+  end
+
+  defp mark(st, on_disk) do
+    if Forget.budget(st.path) do
+      logs = [st.steps | for({_, log, false} <- Tuple.to_list(st.ins), do: log)]
+      sealed = Enum.sum(for log <- logs, do: Log.sealed(log))
+      marks = if sealed != st.sealed, do: [st.n | st.marks], else: st.marks
+      %{st | sealed: sealed, marks: Enum.filter(marks, &(&1 in on_disk))}
+    else
+      %{st | marks: []}
+    end
+  end
+
+  # The newest safe checkpoint is the anchor. Say so when it moves: what lies before it
+  # is not needed for recovery any more.
+  defp drop_anchor(st) do
+    case Enum.find(st.cks, &safe?(st, &1)) do
+      found when found == nil or found == st.anchor ->
+        st
+
+      ck ->
+        again = Enum.filter(st.again, fn {n, _, _} -> n > ck.n end)
+        lines = for({_, name, seq} <- again, do: {name, seq}) ++ for({name, seq, _} <- st.retry, do: {name, seq})
+        held = Enum.reduce(lines, %{}, fn {name, seq}, acc -> Map.update(acc, name, seq, &min(&1, seq)) end)
+        Forget.anchor(st.path, Map.put(ck, :held, held))
+        %{st | anchor: ck, again: again}
+    end
   end
 
   # Fault injection, built in: with limit "chaos" set, the Cell kills itself at

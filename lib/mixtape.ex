@@ -14,6 +14,7 @@ defmodule Mixtape do
     root = Path.expand(root)
 
     children = [
+      %{id: Mixtape.Forget, start: {Mixtape.Forget, :start_link, [opts]}},
       %{id: K, start: {K, :start_link, [[root: root]]}},
       %{id: Flusher, start: {Flusher, :start_link, [opts]}},
       Mixtape.Door.child_spec(root)
