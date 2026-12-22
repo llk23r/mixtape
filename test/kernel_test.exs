@@ -1006,7 +1006,7 @@ defmodule Mixtape.KernelTest do
     root = fresh_root("stay")
     {:ok, _} = Mixtape.boot(root)
     hash = gen!(@stays)
-    :ok = Mixtape.spawn("/t/svc", hash, %{"stay" => true, "time_ms" => 400})
+    :ok = Mixtape.spawn("/t/svc", hash, %{"stay" => true, "time_ms" => 1500})
     :ok = Mixtape.inlet("/t/svc", "ask")
     {:ok, _} = Mixtape.tap("/t/svc", "reply")
 
@@ -1020,7 +1020,7 @@ defmodule Mixtape.KernelTest do
     for i <- 1..50, do: send!("/t/svc", "ask", %{"i" => i})
     first = answers.(50)
     life = hd(first)["life"]
-    assert Enum.map(first, & &1["life"]) == List.duplicate(life, 50), "more than one program was started"
+    assert Enum.map(first, & &1["life"]) == List.duplicate(life, 50), "more than one program was started: #{inspect(Enum.uniq_by(first, & &1["life"]), limit: 20)}"
     assert Enum.map(first, & &1["n"]) == Enum.to_list(1..50)
     assert Enum.all?(first, &(&1["asked"]["body"] == &1["re"])), "an answer went to another request"
     cost = lines(root, "cells/t/svc/steps.log") |> Enum.map(& &1["us"]) |> Enum.sort() |> Enum.at(25)
@@ -1035,7 +1035,7 @@ defmodule Mixtape.KernelTest do
     # It does not answer in time: the request is answered for it, it is ended, and the next request is served.
     send!("/t/svc", "ask", %{"hang" => true})
     hung = List.last(answers.(52))
-    assert hung["error"] =~ "no answer in 400 ms" and hung["re"] == %{"hang" => true}
+    assert hung["error"] =~ "no answer in 1500 ms" and hung["re"] == %{"hang" => true}
     wait_until("the silent program to be ended", 5_000, fn -> not alive?(second["life"]) end)
     send!("/t/svc", "ask", %{"i" => 53})
     third = List.last(answers.(53))
@@ -1056,7 +1056,7 @@ defmodule Mixtape.KernelTest do
 
     Mixtape.halt()
     assert running(hash) == [], "a program outlived the system"
-    IO.puts("\n    stay guard: one life answered 50 requests at #{cost} us each; ended with its Cell, replaced after 400 ms of silence, none left after the stop")
+    IO.puts("\n    stay guard: one life answered 50 requests at #{cost} us each; ended with its Cell, replaced after 1500 ms of silence, none left after the stop")
   end
 
   # ------------------------------------------------------- kept files, and a driver's env

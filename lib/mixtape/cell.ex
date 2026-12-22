@@ -111,6 +111,7 @@ defmodule Mixtape.Cell do
           # A program that computes is run again to rebuild state. An outside program
           # gets here only when its answer never reached the wire: it is asked again.
           env = line(log, seq)
+          caused(prog, log, seq)
           {{:ok, state, outs}, _us, _red} = run(st, prog, env, rec["at"], i, name)
           # Its names mean what they meant then.
           then = for {key, _} <- rec["out"], into: st.names, do: {Wires.base(key), key}
@@ -457,6 +458,7 @@ defmodule Mixtape.Cell do
     :atomics.put(st.slots, @infl_wire, mark_of(name))
     :atomics.put(st.slots, @infl_seq, seq)
     env = line(log, seq)
+    caused(st.mod, log, seq)
     now = System.system_time(:millisecond)
     n = st.n + 1
     {result, us, red} = run(st, st.mod, env, now, n, name)
@@ -466,6 +468,13 @@ defmodule Mixtape.Cell do
     chaos(st)
     finish(st, n, seq, idx)
   end
+
+  # What an outside program does cannot be taken back, so what caused it must be safe
+  # first. Otherwise a crash could take the request away after it was acted on, and give
+  # its id, by which the other side tells a repeat, to another one. A line is made safe
+  # together with every line it came from. Often it is already.
+  defp caused({:exec, _}, log, seq), do: if(Log.committed(log) < seq, do: until_safe())
+  defp caused(_computes, _log, _seq), do: :ok
 
   # Replay, `why`, `try` and recovery all assume a program gives the same result for
   # the same state and input. So now and then the step is run a second time and the

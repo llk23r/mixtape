@@ -139,6 +139,7 @@ An outside program is any script starting with `#!`. It is how a Cell touches th
 - **`mx send` answers once its line is safe.** A program writing to the door directly can send many lines, then `{"op":"sync"}`: when that answers, all of them are safe.
 - **A power cut** loses no more than that: each flush is synced to the disk, and `mx send` answers after the sync.
 - **Outside programs** that were running when the system died are ended at the next start, with everything they started, before any Cell runs. A request that got no answer is asked again under the same `MX_ID`.
+- **Something done out there can be done twice, and never without a record.** An outside program runs only once its request is safe on the disk (1 to 3 ms when it was not already). A crash after it acted and before its answer was written down asks it again with the same `MX_ID`, and no other request ever has that id. So hand `MX_ID` to the other side as its idempotency key (payment providers take one), or look whether `MX_ID` was done before doing it.
 - **A full disk** loses nothing. New lines are refused with the reason, `sync` says it cannot promise, the Cells wait, and everything goes on by itself once there is room (events `disk_refuses`, `disk_again`).
 
 ## Running for months: how much history to keep

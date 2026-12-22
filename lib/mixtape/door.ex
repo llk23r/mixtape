@@ -85,8 +85,12 @@ defmodule Mixtape.Door do
   # "sync": true answers only once the line is safe from a crash of the VM.
   defp run(%{"op" => "send", "to" => to, "in" => inn, "body" => body} = m) do
     with {:ok, id} <- Mixtape.send(to, inn, body, m["trace"]) do
-      if m["sync"], do: Mixtape.sync()
-      {:ok, id}
+      with {:error, why} <- if(m["sync"], do: Mixtape.sync(), else: :ok) do
+        # Sending it again would send it twice, so say that it is there.
+        {:error, "#{id} is taken, but it is not safe yet: #{why}. Do not send it again; ask with sync"}
+      else
+        :ok -> {:ok, id}
+      end
     end
   end
   defp run(%{"op" => "ctl", "cell" => cell, "cmd" => cmd}), do: Mixtape.ctl(cell, cmd)
