@@ -21,6 +21,8 @@ defmodule Mixtape.Door do
 
       case :gen_tcp.listen(0, [:binary, packet: :line, buffer: 4_194_304, active: false, ifaddr: {:local, sock}]) do
         {:ok, listener} ->
+          # Whoever can write to it can run programs here: its owner only.
+          File.chmod!(sock, 0o600)
           File.write!(Path.join(root, "door"), sock <> "\n")
           accept(listener)
 

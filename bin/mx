@@ -4,6 +4,8 @@
 #
 # Run it
 #   mx up | down                                 start the system in the background | stop it
+#   mx run                                       be the system, in the foreground, for a server's service manager: TERM stops it
+#                                                cleanly, and it exits with 1 if it cannot go on
 #   mx spawn <cell> <program file> ['<limits>']  create a Cell running that program (.ex computes, #! runs outside)
 #   mx wire <from> <output> <to> <input> [cap] [--delay ms]
 #                                                bind one Cell's output to a Cell's input. With --delay each line is read
@@ -48,8 +50,12 @@
 ROOT="${MX_ROOT:-.mixtape}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 abs() { echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"; }
-ask() { printf '%s\n' "$1" | nc -U "$(cat "$ROOT/door" 2>/dev/null)" 2>/dev/null || { echo '{"error":"the system is not up: run mx up"}'; return 1; }; }
-alive() { [ -S "$(cat "$ROOT/door" 2>/dev/null)" ] && printf '{"op":"sync"}\n' | nc -U "$(cat "$ROOT/door")" >/dev/null 2>&1; }
+# One line in, one line out. On Linux nc must be told to hang up once it has said its line.
+[ "$(uname)" = Linux ] && NC="nc -N -U" || NC="nc -U"
+[ "$(uname)" = Linux ] && command -v socat >/dev/null && NC="socat -t 60 - UNIX-CONNECT:"
+talk() { d="$(cat "$ROOT/door" 2>/dev/null)"; [ -n "$d" ] || return 1; case "$NC" in *:) $NC"$d" ;; *) $NC "$d" ;; esac; }
+ask() { printf '%s\n' "$1" | talk 2>/dev/null || { echo '{"error":"the system is not up: run mx up"}'; return 1; }; }
+alive() { [ -S "$(cat "$ROOT/door" 2>/dev/null)" ] && printf '{"op":"n","cell":"/"}\n' | talk 2>/dev/null | grep -q error; }
 need() { [ "$1" -ge "$2" ] || { echo "usage: mx $3"; exit 64; }; }
 tool() { R="$(abs "$ROOT")"; code="$1"; shift; (cd "$HERE" && mix run --no-start -e "$code" "$R" "$@"); }
 # A long log is in several files: NAME.log.FROM-TO, then NAME.log. All of them, oldest first.
@@ -62,12 +68,16 @@ case "$cmd" in
   up)     mkdir -p "$ROOT"; R="$(abs "$ROOT")"
           alive && { echo "already up: $R"; exit 0; }
           rm -f "$R/door"
+          # What the last one said when it died is worth keeping.
+          [ -s "$R/node.log" ] && mv "$R/node.log" "$R/node.old"
           # Every stream of the background system is redirected, so a caller that waits
           # for this command's output to close (most agent harnesses do) is not held open.
-          (cd "$HERE" && exec nohup mix run --no-halt -e 'Application.put_env(:mixtape, :exit_on_halt, true); {:ok, _} = Mixtape.boot(hd(System.argv()))' "$R") > "$R/node.log" 2>&1 < /dev/null &
-          echo $! > "$R/pid"
-          for _ in $(seq 150); do alive && break; sleep 0.1; done
+          (cd "$HERE" && exec nohup mix run --no-halt -e 'Mixtape.main(hd(System.argv()))' "$R") > "$R/node.log" 2>&1 < /dev/null &
+          vm=$!
+          # A long journal takes a while: wait for as long as it is at it.
+          while kill -0 $vm 2>/dev/null; do alive && break; sleep 0.1; done
           alive && echo "up: $R" || { echo "did not come up, see $R/node.log"; exit 1; } ;;
+  run)    mkdir -p "$ROOT"; R="$(abs "$ROOT")"; cd "$HERE" && exec mix run --no-halt -e 'Mixtape.main(hd(System.argv()))' "$R" < /dev/null ;;
   down)   ask '{"op":"halt"}' >/dev/null || exit 0
           pid=$(cat "$ROOT/pid" 2>/dev/null)
           for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
@@ -111,7 +121,7 @@ case "$cmd" in
   kill)   need $argc 2 "kill <cell>"; ask "{\"op\":\"ctl\",\"cell\":\"$2\",\"cmd\":{\"op\":\"kill\"}}" ;;
   gen)    need $argc 2 "gen <program file>"; ask "{\"op\":\"gen\",\"file\":\"$(abs "$2")\"}" ;;
   raw)    need $argc 2 "raw '<json>'"; ask "$2" ;;
-  sync)   ask '{"op":"sync"}' ;;
+  sync)   said=$(ask '{"op":"sync"}'); printf '%s\n' "$said"; case "$said" in *'"error"'*|'') exit 1 ;; esac ;;
   top)    tool 'Mixtape.Tools.print_top(hd(System.argv()))' ;;
   map)    tool 'Mixtape.Tools.print_map(hd(System.argv()))' ;;
   state)  need $argc 2 "state <cell> [step]"

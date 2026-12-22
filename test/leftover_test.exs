@@ -105,6 +105,8 @@ defmodule Mixtape.LeftoverTest do
     # What was asked and not answered is asked again, and answered once.
     for c <- ~w(once becomes), do: wait_until("#{c} to answer", 10_000, fn -> mx(root, ["n", "/l/#{c}"]) == ~s({"ok":1}) end)
     assert mx(root, ["down"]) == "down"
+    # A Cell whose program is outside has a state like any other, which never changes.
+    assert Mixtape.Tools.state(root, "/l/once").state == nil
     for c <- ~w(once stays becomes), do: assert(length(lines(root, "cells/l/#{c}/out/reply.log")) == 1)
     assert List.flatten(for c <- ~w(once stays becomes), do: pids(root, c)) |> Enum.filter(&there?/1) == [], "a stop leaves nothing"
   end

@@ -687,7 +687,8 @@ defmodule Mixtape.Tools do
       |> Enum.filter(&(&1["n"] > n and &1["n"] < first))
       |> Enum.reduce({ck.state, Map.get(ck, :applied, 0)}, fn rec, acc ->
         {state, applied} = rebuilt(root, steps, lanes, points, acc, rec["n"] - 1)
-        if rec["err"], do: {state, applied}, else: {elem(run(root, program(root, rec["g"]), state, input(lanes, rec), rec), 1), applied}
+        # An outside program has no state: its steps leave it as it was.
+        if rec["err"] || File.exists?(Path.join([root, "gen", rec["g"] <> ".cmd"])), do: {state, applied}, else: {elem(run(root, program(root, rec["g"]), state, input(lanes, rec), rec), 1), applied}
       end)
 
     {state, _} = rebuilt(root, steps, lanes, points, {state, applied}, first - 1)

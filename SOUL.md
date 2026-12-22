@@ -51,6 +51,11 @@ Everything written to disk goes through `Mixtape.Disk`, which has two kinds of w
 
 `test/power_test.exs` writes down every disk operation of a run and builds the disks a power cut could have left at many moments of it. A write that goes around `Mixtape.Disk` is a write that guard cannot see.
 
+## Being a service
+
+- **The system is in one piece.** Its processes share what is in memory, so when one dies all start again from the disk, which is the same as a crash and is guarded as one. When that does not help the VM ends (`Mixtape.main`). Watching a process and starting it again is the service manager's job.
+- **The lock is a socket somebody listens on** (`Mixtape.Lock`), not a pid in a file. Only the living answer.
+
 ## Forgetting
 
 A log is append-only, but it does not have to be for ever. `keep_mb` bounds a Cell's history, and one rule makes that safe and useful: **a history begins at a checkpoint.** To forget is to move the beginning to a later checkpoint and drop the sealed files wholly before it (`Mixtape.Forget`).
@@ -116,5 +121,6 @@ cells/shop/totals/
 - **An outside program that leaves its process group outlives its Cell.** Its Cell's death, a stop, or the next start after a crash ends the program and everything in its group (its shell writes the pid to `running` before it becomes the program). One that starts a session of its own has left on purpose, and is not followed.
 - **A step costs about 30 to 55 microseconds** on a busy Mac, measured; the program's own share was 0.5. Most of it is JSON and the checkpoint file. Fine for most work, slow for a hot path.
 - **An old line is read by scanning its file from the start.** A sealed file is 8 MB at most, so this no longer grows with the log.
+- **Every guard so far ran on macOS.** What differs on Linux is written for (`/proc` instead of `ps`, how `nc` hangs up) and has not been run there.
 - **A cut wire leaves a little behind.** Its entry in `wires` and its last file stay with the Cell for as long as the Cell is there: tens of bytes and up to one sealed file for each cut.
 - **Programs in `gen/` are never dropped**, not even ones no Cell has run for years.

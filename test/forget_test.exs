@@ -193,7 +193,7 @@ defmodule Mixtape.ForgetTest do
     File.mkdir_p!(crashed)
     File.cp_r!(Path.join(root, "cells"), Path.join(crashed, "cells"))
     File.cp_r!(Path.join(root, "gen"), Path.join(crashed, "gen"))
-    for f <- ["cut", "events.log"], do: File.cp!(Path.join(root, f), Path.join(crashed, f))
+    for f <- ["cut", "journal", "events.log"], do: File.cp!(Path.join(root, f), Path.join(crashed, f))
     Mixtape.halt()
 
     {:ok, _} = Mixtape.boot(crashed)

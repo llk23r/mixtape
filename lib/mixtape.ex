@@ -15,6 +15,8 @@ defmodule Mixtape do
     if ms = opts[:anchor_ms], do: :persistent_term.put(:mx_anchor_ms, ms), else: :persistent_term.erase(:mx_anchor_ms)
 
     children = [
+      # First, before anything of the root is read.
+      %{id: Mixtape.Lock, start: {Mixtape.Lock, :start_link, [root]}},
       %{id: Mixtape.Forget, start: {Mixtape.Forget, :start_link, [opts]}},
       %{id: K, start: {K, :start_link, [[root: root]]}},
       %{id: Flusher, start: {Flusher, :start_link, [opts]}},
@@ -32,6 +34,38 @@ defmodule Mixtape do
       {:ok, sup}
     end
   end
+
+  @doc """
+  Be the system on `root`, in a VM that is there for nothing else (`mx run`, `mx up`).
+
+  The VM ends with the system: with 0 after `mx down` or the signal a server sends to
+  stop something (TERM), and with 1 when the system cannot start or gives up, so that
+  whatever watches it can start it again.
+  """
+  def main(root) do
+    Process.flag(:trap_exit, true)
+    Application.put_env(:mixtape, :exit_on_halt, true)
+
+    case boot(root) do
+      {:ok, _} ->
+        {:ok, _} = System.trap_signal(:sigterm, fn -> stop_and_exit() end)
+        IO.puts("mixtape: running on #{Path.expand(root)}")
+
+      {:error, why} ->
+        IO.puts(:stderr, "mixtape: could not start: #{say(why)}")
+        System.halt(1)
+    end
+  end
+
+  defp stop_and_exit do
+    halt()
+    System.halt(0)
+  end
+
+  defp say({:shutdown, {:failed_to_start_child, _, why}}), do: say(why)
+  defp say({kind, text}) when kind in [:already_running, :no_lock], do: text
+  defp say({%{__exception__: true} = e, [_ | _] = stack}), do: Exception.format(:error, e, Enum.take(stack, 6))
+  defp say(why), do: inspect(why, limit: 20)
 
   defp end_with(sup) do
     ref = Process.monitor(sup)

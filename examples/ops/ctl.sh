@@ -10,4 +10,4 @@
 
 door=$(cat "$MX_ROOT/door") || { echo "no door in $MX_ROOT" >&2; exit 2; }
 req=$(printf '%s' "$1" | jq -c --arg by "$MX_CELL" '{op: "ctl", cell: .cell, cmd: (.cmd + {by: (.cmd.by // $by)})}')
-printf '%s\n' "$req" | nc -U "$door"
+printf '%s\n' "$req" | nc $([ "$(uname)" = Linux ] && echo -N) -U "$door"

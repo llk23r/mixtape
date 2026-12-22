@@ -158,6 +158,26 @@ mx limits /shop/totals '{"keep_mb": 1000}'  this one keeps more; null keeps ever
 - **Files in `kept/`** go when nothing that is still kept names them: no line, no Cell's state, no limit, no program (event `forgot_files`; looked at once a minute after something was dropped or a Cell removed). They do not count towards `keep_mb`. A name only counts written out in full, so a program that wants a file kept holds its whole name.
 - Programs in `gen/` are never dropped. They are small.
 
+## On a server
+
+`mx run` is the system in the foreground, for a service manager to watch. It needs Elixir 1.18, and on Linux `nc` (the OpenBSD one) or `socat` for `mx`. With systemd:
+
+```
+[Service]
+Environment=MX_ROOT=/var/lib/shop
+ExecStart=/opt/mixtape/bin/mx run
+Restart=always
+TimeoutStopSec=60
+```
+
+- **It stops cleanly** on the signal a service manager sends (TERM): everything taken in is made safe first, and it exits with 0. Stopping it any other way is a crash, which it is built for.
+- **It does not stay behind looking alive.** If it cannot start, or dies again and again, it says why and exits with 1, and the service manager starts it again.
+- **One system for one root.** A second one is refused. The lock is held by the running process, so a crash leaves nothing to clean up.
+- **Is it well?** `mx sync` exits with 0 when the system answers and what it has is safe on the disk. For the Cells, follow the events (see "Noticing").
+- **Set `keep_mb`** (above), and leave room on the disk for twice that for each Cell.
+- **Backups.** A snapshot of the disk, all of it at one moment, is a good backup at any time: starting from it is the same as starting after a power cut. A copy made file by file (`cp`, `rsync`) is only good while the system is down.
+- **The door is a file only its owner can write to**, and whoever can write to it can run programs. There is no network port. The files under the root are as readable as you make that directory.
+
 ## Reading a line
 
 Every line a Cell is sent or sends is one JSON object:
