@@ -50,6 +50,9 @@ defmodule Mixtape.Forget do
   @doc "A Cell is being removed. When this returns nothing here looks at its files any more."
   def remove(cell), do: GenServer.call(__MODULE__, {:remove, cell}, 60_000)
 
+  @doc "Its files are gone, and `remove/1` is over."
+  def removed(cell), do: GenServer.cast(__MODULE__, {:removed, cell})
+
   @doc "Look now instead of at the next turn. Returns when done."
   def now, do: GenServer.call(__MODULE__, :now, 60_000)
 
@@ -57,9 +60,7 @@ defmodule Mixtape.Forget do
   def rest, do: GenServer.call(__MODULE__, :rest, 60_000)
 
   @doc "Drop the kept files nothing names, now."
-  def unnamed do
-    with :again <- GenServer.call(__MODULE__, :unnamed, :infinity), do: unnamed()
-  end
+  def unnamed, do: GenServer.call(__MODULE__, :unnamed, :infinity)
 
   @doc "What is wrong with a `keep_mb`, or nil."
   def problem(%{"keep_mb" => mb}) when not is_nil(mb) and not (is_number(mb) and mb > 0), do: "keep_mb is a number of megabytes above 0, or null to keep everything"
@@ -114,7 +115,11 @@ defmodule Mixtape.Forget do
   def init(opts) do
     # `dropped`: something went since the last look for unnamed files, so there may be some.
     # `looking`: who looks for them now, and whether nothing may be dropped until it has.
-    st = %{anchors: %{}, holds: %{}, stuck: %{}, every: Keyword.get(opts, :forget_ms, 1000), kept_ms: Keyword.get(opts, :kept_ms, 60_000), dropped: true, looking: nil, still: false, asked: []}
+    # A Cell can be removed while somebody looks. The long part, reading ahead, goes on, and
+    # what it read of that Cell is forgotten before the end (`gone`). The end is short, and
+    # the two wait for each other: it for a removal under way (`removing`, `ready`), and a
+    # removal for it (`waits`).
+    st = %{removing: false, ready: false, waits: nil, gone: [], anchors: %{}, holds: %{}, stuck: %{}, every: Keyword.get(opts, :forget_ms, 1000), kept_ms: Keyword.get(opts, :kept_ms, 60_000), dropped: true, looking: nil, still: false, asked: []}
     Process.flag(:trap_exit, true)
     Unnamed.tables()
     Process.send_after(self(), :look, st.every)
@@ -124,6 +129,11 @@ defmodule Mixtape.Forget do
 
   @impl true
   def handle_cast({:anchor, cell, anchor}, st), do: {:noreply, %{st | anchors: Map.put(st.anchors, cell, anchor), holds: Map.delete(st.holds, cell)}}
+
+  def handle_cast({:removed, _cell}, st) do
+    st = %{st | removing: false}
+    {:noreply, if(st.looking == nil or st.ready, do: finish(st), else: st)}
+  end
 
   @impl true
   def handle_call({:hold, cell, lines}, _from, st) do
@@ -140,14 +150,16 @@ defmodule Mixtape.Forget do
 
   def handle_call({:reached, cell, input}, _from, st), do: {:reply, through(st, {cell, :cur, input}), st}
 
-  def handle_call({:remove, cell}, _from, st) do
-    st = give_up(st)
-    Unnamed.forget_all()
-    {:reply, :ok, %{st | anchors: Map.delete(st.anchors, cell), holds: Map.delete(st.holds, cell), stuck: Map.delete(st.stuck, cell), dropped: true}}
-  end
+  def handle_call({:remove, cell}, from, %{looking: pid, still: true} = st) when pid != nil, do: {:noreply, %{st | waits: {from, cell}}}
+  def handle_call({:remove, cell}, _from, st), do: {:reply, :ok, leave(st, cell)}
 
   # The system stops: look at nothing from here on.
-  def handle_call(:rest, _from, st), do: {:reply, :ok, %{give_up(st) | still: true}}
+  def handle_call(:rest, _from, st) do
+    st = give_up(st)
+    for from <- st.asked, do: GenServer.reply(from, :ok)
+    {:reply, :ok, %{st | asked: [], still: true}}
+  end
+
   def handle_call(:now, _from, st), do: {:reply, :ok, look(st)}
   def handle_call(:unnamed, from, st), do: {:noreply, unnamed(%{st | asked: [from | st.asked]})}
 
@@ -166,10 +178,7 @@ defmodule Mixtape.Forget do
   end
 
   # It has read what there was. From here until it is done nothing is dropped.
-  def handle_info({:unnamed, pid, :ready}, %{looking: pid} = st) do
-    send(pid, :go)
-    {:noreply, %{st | still: true, dropped: false}}
-  end
+  def handle_info({:unnamed, pid, :ready}, %{looking: pid} = st), do: {:noreply, finish(%{st | ready: true})}
 
   def handle_info({:unnamed, pid, found}, %{looking: pid} = st) do
     st =
@@ -185,7 +194,16 @@ defmodule Mixtape.Forget do
       end
 
     for from <- st.asked, do: GenServer.reply(from, :ok)
-    {:noreply, %{st | looking: nil, still: false, asked: []}}
+    st = %{st | looking: nil, still: false, asked: [], ready: false}
+
+    case st.waits do
+      nil ->
+        {:noreply, st}
+
+      {from, cell} ->
+        GenServer.reply(from, :ok)
+        {:noreply, leave(%{st | waits: nil}, cell)}
+    end
   end
 
   def handle_info({:EXIT, pid, why}, %{looking: pid} = st) when why != :normal, do: {:stop, why, st}
@@ -196,14 +214,27 @@ defmodule Mixtape.Forget do
   defp unnamed(%{looking: nil} = st), do: %{st | looking: Unnamed.start(root())}
   defp unnamed(st), do: st
 
-  # A Cell is going away under it: end it, and look another time.
+  # On to the end, unless a Cell's files are going right now. Its name can be used again, so
+  # nothing read of them may be taken for what is there then.
+  defp finish(%{removing: true} = st), do: st
+
+  defp finish(st) do
+    Enum.each(st.gone, &Unnamed.forget/1)
+    st = %{st | gone: []}
+    if st.ready, do: send(st.looking, :go)
+    if st.ready, do: %{st | ready: false, still: true, dropped: false}, else: st
+  end
+
+  defp leave(st, cell) do
+    %{st | removing: true, gone: [cell | st.gone], anchors: Map.delete(st.anchors, cell), holds: Map.delete(st.holds, cell), stuck: Map.delete(st.stuck, cell), dropped: true}
+  end
+
   defp give_up(%{looking: nil} = st), do: st
 
   defp give_up(%{looking: pid} = st) do
     Process.exit(pid, :kill)
     receive(do: ({:EXIT, ^pid, _} -> :ok))
-    for from <- st.asked, do: GenServer.reply(from, :again)
-    %{st | looking: nil, still: false, asked: [], dropped: true}
+    %{st | looking: nil, ready: false, still: false, dropped: true}
   end
 
   defp root, do: :persistent_term.get(:mx_root)

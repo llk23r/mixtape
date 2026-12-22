@@ -175,6 +175,10 @@ defmodule Mixtape.Unnamed do
     end)
   end
 
-  @doc false
-  def forget_all, do: :ets.delete_all_objects(:mx_names)
+  @doc "Forget what was read of a Cell's files."
+  def forget(cell) do
+    dir = K.dir(cell) <> "/"
+    for {{file, _} = key, _, _} <- :ets.tab2list(:mx_names), String.starts_with?(file, dir), do: :ets.delete(:mx_names, key)
+    :ok
+  end
 end

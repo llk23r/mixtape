@@ -719,6 +719,7 @@ defmodule Mixtape.Kernel do
       :ok = Forget.remove(path)
       :ok = Flusher.forget(path)
       purge(path)
+      Forget.removed(path)
       {:reply, :ok, %{st | inlets: Map.reject(st.inlets, fn {{to, _}, _} -> to == path end), stuck: Map.delete(st.stuck, path), removed: MapSet.put(st.removed, path)}}
     else
       why = if marked == :owed, do: "#{path} is still sending to #{hd(owed)}, which has to read first: try again in a moment", else: "the disk cannot be written: #{inspect(marked)}"

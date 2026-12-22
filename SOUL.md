@@ -64,7 +64,7 @@ A log is append-only, but it does not have to be for ever. `keep_mb` bounds a Ce
 - A log belongs to the Cell whose directory it is in, and that Cell's limit decides. Whoever writes or follows it can only hold it back, up to what they need for their own recovery.
 - Sealing is one rename, after the commit that covers the file, and the name holds the line numbers. So there is no index that could disagree, and a boot has only the open files to bring back to the cut: how long it takes no longer depends on how long the system has run.
 
-- A **kept file** goes when its name is nowhere (`Mixtape.Unnamed`). Nobody counts references: holding the name is the capability, so looking for the name is the whole question, and it is asked of the files themselves. What makes it safe while names move is the order in which they are read.
+- A **kept file** goes when its name is nowhere (`Mixtape.Unnamed`). Nobody counts references: holding the name is the capability, so looking for the name is the whole question, and it is asked of the files themselves. What makes it safe while names move is the order in which they are read. Removing a Cell does not stop the search: one that starts over at every removal never ends where Cells come and go all day.
 
 ## Taking away
 

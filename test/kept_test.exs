@@ -119,6 +119,79 @@ defmodule Mixtape.KeptTest do
     Mixtape.halt()
   end
 
+  test "files go also where Cells are removed one after another, faster than it takes to look" do
+    root = fresh_root("kept-churn")
+    up(root, kept_ms: 50)
+    noop = gen!("def init, do: 0\ndef step(s, _, _), do: {s, []}\n")
+
+    # Much to read, none of it with a name in it: a look takes many times as long as a removal.
+    :ok = Mixtape.spawn("/k/big", noop)
+    :ok = Mixtape.inlet("/k/big", "in", 1000)
+    pad = String.duplicate("0123456789abcdef-", 6000)
+    for i <- 1..500, do: send!("/k/big", "in", %{"i" => i, "pad" => pad})
+
+    :ok = Mixtape.spawn("/k/camera", gen!(@camera), %{"stay" => true})
+    :ok = Mixtape.inlet("/k/camera", "ask")
+    {:ok, _} = Mixtape.tap("/k/camera", "reply")
+    for i <- 1..5, do: send!("/k/camera", "ask", %{"i" => i})
+    wait_until("five shots", 10_000, fn -> Mixtape.n("/k/camera") == 5 end)
+    Mixtape.sync()
+    :ok = Mixtape.rm("/k/camera")
+    assert MapSet.size(kept(root)) == 5
+
+    stop = System.monotonic_time(:millisecond) + 8_000
+
+    churn = fn churn, k, slowest ->
+      :ok = Mixtape.spawn("/k/tmp", noop)
+      {us, :ok} = :timer.tc(fn -> Mixtape.rm("/k/tmp") end)
+      slowest = max(slowest, us)
+      if MapSet.size(kept(root)) == 0 or System.monotonic_time(:millisecond) > stop, do: {k, slowest}, else: churn.(churn, k + 1, slowest)
+    end
+
+    {k, slowest} = churn.(churn, 1, 0)
+    assert MapSet.size(kept(root)) == 0, "#{MapSet.size(kept(root))} files nobody names are still there after #{k} removals"
+    assert slowest < 700_000, "a removal took #{div(slowest, 1000)} ms: it waited for the whole look, and everybody with it"
+    IO.puts("\n    kept guard: gone after #{k} removals in a row, the slowest of them #{div(slowest, 1000)} ms")
+    Mixtape.halt()
+  end
+
+  test "a Cell that takes the name of a removed one is looked at itself, not remembered as the old one" do
+    root = fresh_root("kept-again")
+    up(root, kept_ms: 3_600_000)
+    :ok = Mixtape.spawn("/k/camera", gen!(@camera), %{"stay" => true})
+    :ok = Mixtape.inlet("/k/camera", "ask")
+    {:ok, _} = Mixtape.tap("/k/camera", "reply")
+    for i <- 1..2, do: send!("/k/camera", "ask", %{"i" => i})
+    wait_until("two shots", 10_000, fn -> Mixtape.n("/k/camera") == 2 end)
+    Mixtape.sync()
+    [a, b] = for l <- lines(root, "cells/k/camera/out/reply.log"), do: l["body"]["kept"]["shot"]
+    noop = gen!("def init, do: 0\ndef step(s, _, _), do: {s, []}\n")
+
+    # The same log at the same length, twice: only the name in it is another.
+    sizes =
+      for name <- [a, b] do
+        :ok = Mixtape.spawn("/k/holds", noop)
+        :ok = Mixtape.inlet("/k/holds", "in")
+        send!("/k/holds", "in", %{"shot" => name})
+        wait_until("it to be read", 5_000, fn -> Mixtape.n("/k/holds") == 1 end)
+        Mixtape.sync()
+        size = File.stat!(Path.join(root, "cells/k/holds/in/in.log")).size
+
+        if name == a do
+          :ok = Forget.unnamed()
+          :ok = Mixtape.rm("/k/holds")
+        end
+
+        size
+      end
+
+    assert [same, same] = sizes, "the two logs differ in length, so this shows nothing"
+    :ok = Mixtape.rm("/k/camera")
+    :ok = Forget.unnamed()
+    assert kept(root) == MapSet.new([b])
+    Mixtape.halt()
+  end
+
   test "a file whose line waits for room on a full wire is not named anywhere yet, and stays" do
     root = fresh_root("kept-wait")
     up(root, kept_ms: 3_600_000)
