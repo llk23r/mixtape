@@ -47,6 +47,9 @@ defmodule Mixtape.Flusher do
   @doc "End the journal: afterwards the log files alone hold everything."
   def cut, do: GenServer.call(__MODULE__, :cut, 60_000)
 
+  @doc "A Cell is being removed: write nothing more to its logs. What the journal has of them is skipped at a boot."
+  def forget(cell), do: GenServer.call(__MODULE__, {:forget, cell}, 60_000)
+
   @doc "Why the disk cannot be written just now, or nil."
   def trouble, do: :persistent_term.get(:mx_trouble, nil)
 
@@ -130,6 +133,16 @@ defmodule Mixtape.Flusher do
   def handle_call(:cut, _from, st) do
     st = st |> flush() |> do_cut()
     {:reply, promise(), st}
+  end
+
+  def handle_call({:forget, cell}, _from, st) do
+    for {path, id, ref} <- :ets.tab2list(:mx_logs), Mixtape.Forget.owner(path) == cell do
+      :ets.delete(:mx_logs, path)
+      for s <- (:atomics.get(ref, @evicted) + 1)..:atomics.get(ref, 1)//1, do: :ets.delete(:mx_rec, {id, s})
+    end
+
+    keep = &(Mixtape.Forget.owner(&1) != cell)
+    {:reply, :ok, %{st | lines: Map.filter(st.lines, fn {p, _} -> keep.(p) end), bytes: Map.filter(st.bytes, fn {p, _} -> keep.(p) end), dirty: MapSet.filter(st.dirty, keep)}}
   end
 
   defp promise, do: if(why = trouble(), do: {:error, "the disk cannot be written (#{why}): nothing is lost, and it is tried again"}, else: :ok)

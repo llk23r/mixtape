@@ -25,7 +25,7 @@ defmodule Mixtape.Kernel do
   """
   use GenServer
 
-  alias Mixtape.{Cell, Disk, Forget, Gen, Log}
+  alias Mixtape.{Cell, Disk, Flusher, Forget, Gen, Log, Wires}
 
   @slots 9
   @started 1
@@ -126,6 +126,9 @@ defmodule Mixtape.Kernel do
     :persistent_term.put(:mx_root, root)
     :persistent_term.put(:mx_t0, System.monotonic_time(:millisecond))
     :persistent_term.put(:mx_g, :atomics.new(1, signed: false))
+    # A Cell whose removal was cut short is removed.
+    for path <- find_cells(Path.join(root, "cells"), "", "removing"), do: purge(path)
+    Mixtape.Kept.tidy(root)
     # Before anything reads the files: back to the last committed cut.
     dropped = Log.restore(root)
     :ets.new(:mx_rec, [:named_table, :public, :set, write_concurrency: true, read_concurrency: true])
@@ -137,7 +140,7 @@ defmodule Mixtape.Kernel do
 
     clean = Path.join(root, "clean")
     existing = find_cells(Path.join(root, "cells"), "")
-    st = %{next_log: 1, pids: %{}, stuck: %{}, inlets: %{}, halting: false}
+    st = %{pids: %{}, stuck: %{}, inlets: %{}, halting: false, removed: MapSet.new()}
     # The system's events: every boot, every Cell's events. It exists from the first boot,
     # so a watcher can follow it before anything has happened.
     {_, st} = open_log("events.log", st)
@@ -155,11 +158,11 @@ defmodule Mixtape.Kernel do
     {:ok, st}
   end
 
-  defp find_cells(dir, path) do
+  defp find_cells(dir, path, mark \\ "gen") do
     case File.ls(dir) do
       {:ok, names} ->
-        here = if "gen" in names and path != "", do: [path], else: []
-        subs = for name <- names, name not in ["in", "out", "files"], File.dir?(Path.join(dir, name)), do: find_cells(Path.join(dir, name), path <> "/" <> name)
+        here = if mark in names and (mark == "removing" or "removing" not in names) and path != "", do: [path], else: []
+        subs = for name <- names, name not in ["in", "out", "files"], File.dir?(Path.join(dir, name)), do: find_cells(Path.join(dir, name), path <> "/" <> name, mark)
         here ++ List.flatten(subs)
 
       _ ->
@@ -167,11 +170,54 @@ defmodule Mixtape.Kernel do
     end
   end
 
+  # A wire is in two files, its writer's and its reader's. What a crash left done in one
+  # is done in the other.
   defp finish_wires(path, cells) do
-    for {inn, %{"from" => from, "out" => out} = w} <- config(path).wires["in"], from in cells, config(from).wires["out"][out] == nil do
-      update_wires(from, &put_in(&1, ["out", out], w |> Map.take(["log", "cap", "delay"]) |> Map.merge(%{"to" => path, "in" => inn})))
+    for {inn, %{"from" => from} = w} <- config(path).wires["in"], from in cells do
+      case Enum.find(config(from).wires["out"], fn {_, o} -> o["log"] == w["log"] end) do
+        nil -> if w["out"] && !w["cut"], do: update_wires(from, &put_in(&1, ["out", w["out"]], w |> Map.take(["log", "cap", "delay"]) |> Map.merge(%{"to" => path, "in" => inn})))
+        {_, %{"cut" => true}} -> if !w["cut"], do: update_wires(path, &put_in(&1, ["in", inn, "cut"], true))
+        _ -> :ok
+      end
     end
   end
+
+  @doc "Is this a Cell, by its files? One being removed is not. `/` always is."
+  def cell_there?(_root, "/"), do: true
+
+  def cell_there?(root, path) do
+    dir = Path.join([root, "cells" | segments(path)])
+    File.exists?(Path.join(dir, "gen")) and not File.exists?(Path.join(dir, "removing"))
+  end
+
+  # Everything that is this Cell's in its directory. Another Cell can live in a directory
+  # below it, and stays. `removing` goes last: until then a boot goes on from here.
+  defp purge(path) do
+    dir = dir(path)
+    # Whoever once wrote to it or followed it no longer has that log to go by.
+    for other <- find_cells(Path.join(root(), "cells"), ""), other != path, {way, entries} <- config(other).wires, {key, w} <- entries, Forget.owner(w["log"]) == path, !w["gone"] do
+      update_wires(other, &update_in(&1, [way, key], fn w -> Map.merge(w, %{"cut" => true, "gone" => true}) end))
+      reload_if_there(other)
+    end
+
+    File.rm_rf(Path.join(dir, "files"))
+
+    for sub <- [Path.join(dir, "in"), Path.join(dir, "out")], File.dir?(sub) do
+      for name <- File.ls!(sub), do: Disk.rm(Path.join(sub, name))
+      # Or a power cut could bring a log back, and the next Cell of this name would have it.
+      Disk.sync_dir(sub)
+      File.rmdir(sub)
+    end
+
+    for name <- File.ls!(dir), name != "removing", file = Path.join(dir, name), File.regular?(file), do: Disk.rm(file)
+    Disk.sync_dir(dir)
+    Disk.rm(Path.join(dir, "removing"))
+    Disk.sync_dir(dir)
+    # Its directory, and those above that are empty now.
+    Enum.reduce_while(length(segments(path))..1//-1, :ok, fn k, _ -> if(File.rmdir(Path.join([root(), "cells" | Enum.take(segments(path), k)])) == :ok, do: {:cont, :ok}, else: {:halt, :ok}) end)
+  end
+
+  defp reload_if_there(path), do: if(:ets.whereis(:mx_cells) != :undefined and exists?(path), do: reload(path))
 
   defp register(path) do
     :ets.insert(:mx_cells, {path, nil, :atomics.new(@slots, signed: true), :running})
@@ -195,10 +241,16 @@ defmodule Mixtape.Kernel do
   # watcher can follow to see every Cell.
   defp cell_event(path, map, st) do
     map = Map.put(map, "at", System.system_time(:millisecond))
-    {log, st} = open_log(rel(path, "events.log"), st)
-    Log.append(log, Log.line(map))
+    # The last word of a Cell that was removed can come after it.
+    st = if exists?(path), do: own_event(path, map, st), else: st
     {all, st} = open_log("events.log", st)
     Log.append(all, Log.line(Map.put(map, "cell", path)))
+    st
+  end
+
+  defp own_event(path, map, st) do
+    {log, st} = open_log(rel(path, "events.log"), st)
+    Log.append(log, Log.line(map))
     st
   end
 
@@ -222,8 +274,9 @@ defmodule Mixtape.Kernel do
         for slot <- [1, 2, 3, 6], do: :atomics.put(ref, slot, lines)
         :atomics.put(ref, 8, Mixtape.Segments.first(file) - 1)
         :atomics.put(ref, 9, Mixtape.Segments.base(file))
-        :ets.insert(:mx_logs, {path, st.next_log, ref})
-        {%Log{id: st.next_log, ref: ref, path: path}, %{st | next_log: st.next_log + 1}}
+        id = :erlang.unique_integer([:positive])
+        :ets.insert(:mx_logs, {path, id, ref})
+        {%Log{id: id, ref: ref, path: path}, st}
     end
   end
 
@@ -242,7 +295,14 @@ defmodule Mixtape.Kernel do
     write_json(file, fun.(read_json(file)))
   end
 
+  # From outside. A disk that refuses is the caller's answer, not the end of the system.
   @impl true
+  def handle_call({:do, msg}, from, st) do
+    handle_call(msg, from, st)
+  rescue
+    e in File.Error -> {:reply, {:error, "the disk cannot be written: #{Exception.message(e)}"}, st}
+  end
+
   def handle_call({:open_log, path}, _from, st) do
     {log, st} = open_log(path, st)
     {:reply, log, st}
@@ -291,6 +351,10 @@ defmodule Mixtape.Kernel do
       problem = Mixtape.Exec.env_problem(limits["env"]) || Forget.problem(limits) ->
         {:reply, {:error, problem}, st}
 
+      # The journal may still hold lines of the Cell that had this name: end it first.
+      path in st.removed and Flusher.cut() != :ok ->
+        {:reply, {:error, "the disk cannot be written (#{Flusher.trouble()})"}, st}
+
       true ->
         dir = dir(path)
         Disk.mkdir(Path.join(dir, "in"))
@@ -300,7 +364,7 @@ defmodule Mixtape.Kernel do
         # Last: a directory with a `gen` is a Cell, and a Cell has all of the above.
         Disk.durable!(Path.join(dir, "gen"), hash <> "\n")
         st = cell_ctl(path, %{"op" => "spawn", "gen" => hash, "limits" => limits}, st)
-        {:reply, :ok, start_cell(register(path), st)}
+        {:reply, :ok, start_cell(register(path), %{st | removed: MapSet.delete(st.removed, path)})}
     end
   end
 
@@ -311,20 +375,27 @@ defmodule Mixtape.Kernel do
   # many milliseconds after it was written. This is the system's only clock. A Cell
   # that must act later writes a line on a delayed wire to itself.
   def handle_call({:wire, from, out, to, inn, cap, delay}, _from, st) do
-    lane = rel(to, "in/#{inn}.log")
     held = if delay, do: %{"delay" => delay}, else: %{}
 
     cond do
       not exists?(from) or not exists?(to) ->
         {:reply, {:error, "both Cells must exist"}, st}
 
-      Map.has_key?(config(to).wires["in"], inn) ->
-        {:reply, {:error, "#{to} input #{inn} already has a writer"}, st}
+      problem = Wires.problem(out) || Wires.problem(inn) ->
+        {:reply, {:error, problem}, st}
+
+      Wires.live(config(to).wires["in"], inn) ->
+        {:reply, {:error, "#{to} input #{inn} already has a writer (mx unwire #{to} in/#{inn} cuts it)"}, st}
+
+      Wires.live(config(from).wires["out"], out) ->
+        {:reply, {:error, "#{from} output #{out} already goes somewhere (mx unwire #{from} out/#{out} cuts it)"}, st}
 
       delay != nil and not (is_integer(delay) and delay > 0) ->
         {:reply, {:error, "a delay is a whole number of milliseconds, 1 or more"}, st}
 
       true ->
+        {inn, out} = {Wires.free(config(to).wires["in"], inn), Wires.free(config(from).wires["out"], out)}
+        lane = rel(to, "in/#{inn}.log")
         {_, st} = open_log(lane, st)
         # Two files, the reader's first. It names the writer's output, so that a boot can
         # finish a wire a crash left half made.
@@ -340,16 +411,19 @@ defmodule Mixtape.Kernel do
 
   # An inlet is an input whose writer is the outside world, through `send`.
   def handle_call({:inlet, to, inn, cap}, _from, st) do
-    lane = rel(to, "in/#{inn}.log")
-
     cond do
       not exists?(to) ->
         {:reply, {:error, "no Cell #{to}"}, st}
 
-      Map.has_key?(config(to).wires["in"], inn) ->
-        {:reply, {:error, "#{to} input #{inn} already has a writer"}, st}
+      problem = Wires.problem(inn) ->
+        {:reply, {:error, problem}, st}
+
+      Wires.live(config(to).wires["in"], inn) ->
+        {:reply, {:error, "#{to} input #{inn} already has a writer (mx unwire #{to} in/#{inn} cuts it)"}, st}
 
       true ->
+        inn = Wires.free(config(to).wires["in"], inn)
+        lane = rel(to, "in/#{inn}.log")
         {_, st} = open_log(lane, st)
         update_wires(to, &put_in(&1, ["in", inn], %{"log" => lane, "cap" => cap, "from" => "door"}))
         st = cell_ctl(to, %{"op" => "inlet", "in" => inn}, st)
@@ -370,10 +444,15 @@ defmodule Mixtape.Kernel do
       not File.exists?(Path.join(root(), log)) ->
         {:reply, {:error, "no log #{log}"}, st}
 
-      Map.has_key?(config(to).wires["in"], inn) ->
-        {:reply, {:error, "#{to} already has an input named #{inn}"}, st}
+      String.contains?(inn, "~") ->
+        # A follow has no log of its own, so any other name will do: a Cell's path, say.
+        {:reply, {:error, "an input's name has no ~ in it"}, st}
+
+      Wires.live(config(to).wires["in"], inn) ->
+        {:reply, {:error, "#{to} already has an input named #{inn} (mx unwire #{to} in/#{inn} cuts it)"}, st}
 
       true ->
+        inn = Wires.free(config(to).wires["in"], inn)
         {_, st} = open_log(log, st)
         update_wires(to, &put_in(&1, ["in", inn], %{"log" => log, "follow" => true, "from" => "follow"}))
         st = cell_ctl(to, %{"op" => "follow", "log" => log, "in" => inn}, st)
@@ -385,34 +464,95 @@ defmodule Mixtape.Kernel do
 
   # A tap is an output bound to a plain log that no Cell reads.
   def handle_call({:tap, from, out}, _from, st) do
-    lane = rel(from, "out/#{out}.log")
+    live = exists?(from) && Wires.live(config(from).wires["out"], out)
 
-    if exists?(from) do
-      {_, st} = open_log(lane, st)
-      update_wires(from, &put_in(&1, ["out", out], %{"log" => lane, "cap" => nil, "to" => nil}))
-      st = cell_ctl(from, %{"op" => "tap", "out" => out}, st)
-      reload(from)
-      {:reply, {:ok, lane}, st}
+    cond do
+      not exists?(from) ->
+        {:reply, {:error, "no Cell #{from}"}, st}
+
+      problem = Wires.problem(out) ->
+        {:reply, {:error, problem}, st}
+
+      match?({_, %{"to" => nil}}, live) ->
+        {:reply, {:ok, elem(live, 1)["log"]}, st}
+
+      live ->
+        {:reply, {:error, "#{from} output #{out} already goes somewhere (mx unwire #{from} out/#{out} cuts it)"}, st}
+
+      true ->
+        out = Wires.free(config(from).wires["out"], out)
+        lane = rel(from, "out/#{out}.log")
+        {_, st} = open_log(lane, st)
+        update_wires(from, &put_in(&1, ["out", out], %{"log" => lane, "cap" => nil, "to" => nil}))
+        st = cell_ctl(from, %{"op" => "tap", "out" => out}, st)
+        reload(from)
+        {:reply, {:ok, lane}, st}
+    end
+  end
+
+  # Cutting a wire is closing a pipe. Its writer can send nothing more; what it sent
+  # before is on the wire, and its reader reads that to the end. The entries stay: the
+  # steps of both Cells go on naming this log. `what` is `in/NAME` or `out/NAME`, and a
+  # wire between two Cells can be cut at either end.
+  def handle_call({:unwire, path, what}, _from, st) do
+    with true <- exists?(path) || "no Cell #{path}",
+         [way, name] when way in ["in", "out"] <- String.split(to_string(what), "/", parts: 2),
+         {key, w} <- Wires.live(config(path).wires[way], name) || "#{path} has no #{way}put #{name}" do
+      other = if way == "in", do: w["from"], else: w["to"]
+      back = if way == "in", do: "out", else: "in"
+      there = other && exists?(other) && Enum.find_value(config(other).wires[back], fn {k, o} -> o["log"] == w["log"] && !o["follow"] && {other, back, k} end)
+      last = if w["follow"], do: %{"end" => w["log"] |> open_log(st) |> elem(0) |> Log.len()}, else: %{}
+      # The writer's end first: a crash in between is finished at the next start.
+      ends = [{path, way, key} | List.wrap(there || nil)] |> Enum.sort_by(&(elem(&1, 1) == "in"))
+      st = Enum.reduce(ends, st, fn {cell, way, key}, st -> cell_ctl(cell, %{"op" => "unwire", "what" => "#{way}/#{key}"}, st) end)
+      for {cell, way, key} <- ends, do: update_wires(cell, &update_in(&1, [way, key], fn w -> w |> Map.put("cut", true) |> Map.merge(last) end))
+      for {cell, _, _} <- ends, do: reload(cell)
+      {:reply, :ok, %{st | inlets: Map.delete(st.inlets, {path, name})}}
     else
-      {:reply, {:error, "no Cell #{from}"}, st}
+      why when is_binary(why) -> {:reply, {:error, why}, st}
+      _ -> {:reply, {:error, "say which: in/NAME or out/NAME, not #{inspect(what)}"}, st}
+    end
+  end
+
+  # Remove a Cell and all that is in its directory. Nobody may be wired to it: cutting
+  # those wires is a decision about the other Cells, so it is made there.
+  def handle_call({:rm, path}, _from, st) do
+    if exists?(path) do
+      others = for {cell, _, _, _} <- :ets.tab2list(:mx_cells), cell != path, do: {cell, config(cell).wires}
+      mine = config(path).wires
+
+      cuts =
+        for({key, w} <- mine["in"], !w["cut"], exists?(w["from"]), w["from"] != path, do: "#{path} in/#{Wires.base(key)}") ++
+          for({key, w} <- mine["out"], !w["cut"], w["to"] not in [nil, path], do: "#{path} out/#{Wires.base(key)}") ++
+          for({cell, wires} <- others, {key, %{"follow" => true} = w} <- wires["in"], !w["cut"], Forget.owner(w["log"]) == path, do: "#{cell} in/#{Wires.base(key)}")
+
+      reading = for {cell, wires} <- others, {key, %{"follow" => true, "cut" => true} = w} <- wires["in"], !w["gone"], Forget.owner(w["log"]) == path, Forget.reached(cell, key) < w["end"], do: cell
+
+      cond do
+        cuts != [] -> {:reply, {:error, "#{path} is wired. Cut it loose first: " <> Enum.map_join(cuts, "; ", &"mx unwire #{&1}")}, st}
+        reading != [] -> {:reply, {:error, "#{hd(reading)} is still reading a log of #{path}: try again in a moment"}, st}
+        true -> remove(path, end_process(path, st))
+      end
+    else
+      {:reply, {:error, "no Cell #{path}"}, st}
     end
   end
 
   def handle_call({:send, to, inn, body, trace}, _from, st) do
-    case if(why = Mixtape.Flusher.trouble(), do: {:refused, why}, else: inlet(to, inn, st)) do
+    case if(why = Flusher.trouble(), do: {:refused, why}, else: inlet(to, inn, st)) do
       {:refused, why} ->
         {:reply, {:error, "the disk cannot be written (#{why}): nothing is taken in until it can"}, st}
 
       {nil, st} ->
         {:reply, {:error, "#{to} has no inlet named #{inn}"}, st}
 
-      {{log, cap}, st} ->
+      {{log, cap, key}, st} ->
         seq = Log.len(log) + 1
 
         if is_integer(cap) and seq - Log.consumed(log) > cap do
           {:reply, {:error, :full}, st}
         else
-          id = "in:#{to}/#{inn}:#{seq}"
+          id = "in:#{to}/#{key}:#{seq}"
           Log.put(log, seq, Log.line(%{"id" => id, "t" => trace || id, "p" => nil, "from" => "door", "n" => seq, "body" => body}))
           wake(to)
           {:reply, {:ok, id}, st}
@@ -504,8 +644,9 @@ defmodule Mixtape.Kernel do
     st = %{st | halting: true}
     for {pid, _} <- st.pids, do: Process.exit(pid, :kill)
     st = drain_exits(st)
+    :ok = Forget.rest()
     for {path, _, slots, _} <- :ets.tab2list(:mx_cells), do: reap(path, slots)
-    if Mixtape.Flusher.cut() == :ok, do: Disk.durable(Path.join(root(), "clean"), "")
+    if Flusher.cut() == :ok, do: Disk.durable(Path.join(root(), "clean"), "")
     {:reply, :ok, st}
   end
 
@@ -516,9 +657,10 @@ defmodule Mixtape.Kernel do
 
       _ ->
         with true <- exists?(to),
-             %{"log" => lane, "cap" => cap, "from" => "door"} <- config(to).wires["in"][inn] do
+             {key, %{"log" => lane, "cap" => cap, "from" => "door"}} <- Wires.live(config(to).wires["in"], inn) do
           {log, st} = open_log(lane, st)
-          {{log, cap}, %{st | inlets: Map.put(st.inlets, {to, inn}, {log, cap})}}
+          found = {log, cap, key}
+          {found, %{st | inlets: Map.put(st.inlets, {to, inn}, found)}}
         else
           _ -> {nil, st}
         end
@@ -536,6 +678,51 @@ defmodule Mixtape.Kernel do
     case pid_of(path) do
       pid when is_pid(pid) -> Process.exit(pid, :kill)
       _ -> :ok
+    end
+  end
+
+  defp end_process(path, st) do
+    pid = pid_of(path)
+
+    if is_pid(pid) do
+      Process.exit(pid, :kill)
+      receive(do: ({:EXIT, ^pid, _} -> :ok))
+      reap(path, slots(path))
+    end
+
+    %{st | pids: Map.delete(st.pids, pid)}
+  end
+
+  defp remove(path, st) do
+    # Its last step may have sent lines that are not all on their wires yet: a record
+    # is a promise to whoever reads them. Then it goes on, and is not removed now.
+    {steps, st} = open_log(rel(path, "steps.log"), st)
+    last = if Log.len(steps) > 0, do: Log.term(Log.read(steps, Log.len(steps))), else: %{}
+    outs = config(path).wires["out"]
+    {owed, st} = Enum.flat_map_reduce(last["out"] || %{}, st, fn {key, [_, to]}, st ->
+      if outs[key]["gone"] || Forget.owner(outs[key]["log"]) == path do
+        {[], st}
+      else
+        {log, st} = open_log(outs[key]["log"], st)
+        {if(Log.len(log) < to, do: [outs[key]["to"]], else: []), st}
+      end
+    end)
+
+    # From the moment this is on the disk it is not a Cell, whatever happens.
+    marked = if owed == [], do: Disk.durable(Path.join(dir(path), "removing"), ""), else: :owed
+
+    if marked == :ok do
+      st = note(st, %{"ev" => "removed", "cell" => path})
+      :ets.delete(:mx_cells, path)
+      :ets.delete(:mx_keep, path)
+      :ets.match_delete(:mx_follow, {:_, path})
+      :ok = Forget.remove(path)
+      :ok = Flusher.forget(path)
+      purge(path)
+      {:reply, :ok, %{st | inlets: Map.reject(st.inlets, fn {{to, _}, _} -> to == path end), stuck: Map.delete(st.stuck, path), removed: MapSet.put(st.removed, path)}}
+    else
+      why = if marked == :owed, do: "#{path} is still sending to #{hd(owed)}, which has to read first: try again in a moment", else: "the disk cannot be written: #{inspect(marked)}"
+      {:reply, {:error, why}, start_cell(path, st)}
     end
   end
 

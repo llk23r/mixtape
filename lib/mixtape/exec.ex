@@ -80,9 +80,12 @@ defmodule Mixtape.Exec do
   """
 
   @doc "Run the program for one request and return the reply."
-  def run(file, body, ctx, %{limits: %{"stay" => true}} = cell), do: ask(file, body, ctx, cell)
+  def run(file, body, ctx, cell) do
+    Mixtape.Unnamed.spoken()
+    if cell.limits["stay"] == true, do: ask(file, body, ctx, cell), else: once(file, body, ctx, cell)
+  end
 
-  def run(file, body, ctx, %{dir: dir, slots: slots, limits: limits, path: path}) do
+  defp once(file, body, ctx, %{dir: dir, slots: slots, limits: limits, path: path}) do
     files = Path.join(dir, "files")
     File.mkdir_p!(files)
     err = Path.join(dir, "stderr")

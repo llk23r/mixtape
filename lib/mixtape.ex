@@ -86,6 +86,15 @@ defmodule Mixtape do
   @doc "Bind `from`'s output `out` to a plain log that no Cell reads. Returns `{:ok, log path}`."
   def tap(from, out), do: call({:tap, from, out})
 
+  @doc """
+  Cut a wire, an inlet, a tap or a follow: `what` is `in/NAME` or `out/NAME`. Nothing more
+  is written to it, and what is on it is still read. The name can then be wired again.
+  """
+  def unwire(path, what), do: call({:unwire, path, what})
+
+  @doc "Remove a Cell and its whole history. Refused while another Cell is wired to it."
+  def rm(path), do: call({:rm, path})
+
   @doc "Write one line to an inlet. Returns `{:ok, id}`, or `{:error, :full}` when the wire is at its cap."
   def send(to, inn, body, trace \\ nil), do: call({:send, to, inn, body, trace})
 
@@ -131,5 +140,5 @@ defmodule Mixtape do
     Log.len(log) - Log.consumed(log)
   end
 
-  defp call(msg), do: GenServer.call(K, msg, 30_000)
+  defp call(msg), do: GenServer.call(K, {:do, msg}, 30_000)
 end

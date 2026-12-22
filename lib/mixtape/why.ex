@@ -293,7 +293,7 @@ defmodule Mixtape.Why do
       outs = (root |> Path.join(Tools.cell_file(path, "wires")) |> File.read!() |> JSON.decode!())["out"]
 
       answers =
-        for {name, [from, to]} <- rec["out"] || %{}, out = outs[name], line <- Tools.span(root, out["log"], from, to) || [] do
+        for {name, [from, to]} <- rec["out"] || %{}, out = outs[name], line <- Tools.put(root, out, from, to) || [] do
           Map.delete(line["body"], "re")
         end
 
@@ -319,9 +319,9 @@ defmodule Mixtape.Why do
     wires = root |> Path.join(Tools.cell_file(path, "wires")) |> File.read!() |> JSON.decode!()
 
     # A line its reader no longer keeps cannot be compared; the others still are.
-    sent = for {name, [from, to]} <- rec["out"], lines = Tools.span(root, wires["out"][name]["log"], from, to), into: %{}, do: {name, Enum.map(lines, & &1["body"])}
+    sent = for {name, [from, to]} <- rec["out"], lines = Tools.put(root, wires["out"][name], from, to), into: %{}, do: {Mixtape.Wires.base(name), Enum.map(lines, & &1["body"])}
     now = Enum.group_by(outputs(plain), &hd/1, &List.last/1)
-    error(plain) == nil and Map.keys(rec["out"]) == Map.keys(now) and sent == Map.take(now, Map.keys(sent))
+    error(plain) == nil and Enum.sort(Enum.map(Map.keys(rec["out"]), &Mixtape.Wires.base/1)) == Map.keys(now) and sent == Map.take(now, Map.keys(sent))
   end
 
   defp compile(hash, source) do

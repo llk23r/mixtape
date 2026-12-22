@@ -8,7 +8,7 @@ defmodule Mixtape.Door do
 
       echo '{"op":"send","to":"/shop/worker","in":"orders","body":{"sku":"a"}}' | nc -U "$(cat ROOT/door)"
 
-  Ops: gen (source | file), spawn, wire, inlet, tap, follow, send, ctl, sync, n, halt.
+  Ops: gen (source | file), spawn, wire, inlet, tap, follow, unwire, rm, send, ctl, sync, n, halt.
   The socket's path is written to the file `door` under the root.
   """
 
@@ -88,6 +88,8 @@ defmodule Mixtape.Door do
     end
   end
   defp run(%{"op" => "ctl", "cell" => cell, "cmd" => cmd}), do: Mixtape.ctl(cell, cmd)
+  defp run(%{"op" => "unwire", "cell" => cell, "what" => what}), do: Mixtape.unwire(cell, what)
+  defp run(%{"op" => "rm", "cell" => cell}), do: Mixtape.rm(cell)
   defp run(%{"op" => "sync"}), do: Mixtape.sync()
 
   # Stop the system. The answer goes out first; then every Cell is killed and the

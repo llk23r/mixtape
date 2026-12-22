@@ -14,7 +14,7 @@ defmodule Mixtape.Layout do
   make the system match: a Cell that is missing is spawned, a Cell whose program file
   changed gets the new program (its state carries over), a wire, inlet, tap or follow
   that is missing is made. Nothing is ever removed, and a wire that exists but differs
-  is reported, because there is no command that takes a wire away. Limits the layout
+  is reported: cutting it (`mx unwire`) is for whoever runs the system to decide. Limits the layout
   states and the Cell does not have are set.
 
   It only reads. `mx apply` runs what it prints.
@@ -50,19 +50,19 @@ defmodule Mixtape.Layout do
             end
 
           ["inlet", cell, input] ->
-            need(todo, problems, cells, n, cell, wires(root, cell)["in"][input], &(&1["from"] == "door"), ["inlet", cell, input], "#{cell} input #{input}")
+            need(todo, problems, cells, n, cell, live(root, cell, "in", input), &(&1["from"] == "door"), ["inlet", cell, input], "#{cell} input #{input}")
 
           ["tap", cell, output] ->
-            need(todo, problems, cells, n, cell, wires(root, cell)["out"][output], &(&1["to"] == nil), ["tap", cell, output], "#{cell} output #{output}")
+            need(todo, problems, cells, n, cell, live(root, cell, "out", output), &(&1["to"] == nil), ["tap", cell, output], "#{cell} output #{output}")
 
           ["follow", log, cell, input] ->
-            need(todo, problems, cells, n, cell, wires(root, cell)["in"][input], &(&1["follow"] == true and &1["log"] == Mixtape.log_path(log)), ["follow", log, cell, input], "#{cell} input #{input}")
+            need(todo, problems, cells, n, cell, live(root, cell, "in", input), &(&1["follow"] == true and &1["log"] == Mixtape.log_path(log)), ["follow", log, cell, input], "#{cell} input #{input}")
 
           ["wire", from, out, to, input | rest] ->
             {cap, delay} = wire_options(rest)
             command = ["wire", from, out, to, input, "#{cap}"] ++ if(delay, do: ["--delay", "#{delay}"], else: [])
-            there = wires(root, to)["in"][input]
-            here = wires(root, from)["out"][out]
+            there = live(root, to, "in", input)
+            here = live(root, from, "out", out)
 
             cond do
               not MapSet.member?(cells, from) or not MapSet.member?(cells, to) ->
@@ -75,7 +75,7 @@ defmodule Mixtape.Layout do
                 {todo, problems, cells}
 
               true ->
-                {todo, problems ++ ["line #{n}: #{from} [#{out}] or #{to} [#{input}] is already wired, and differently; nothing takes a wire away, so it is left as it is"], cells}
+                {todo, problems ++ ["line #{n}: #{from} [#{out}] or #{to} [#{input}] is already wired, and differently, so it is left as it is (mx unwire cuts it)"], cells}
             end
 
           other ->
@@ -92,7 +92,7 @@ defmodule Mixtape.Layout do
       not MapSet.member?(cells, cell) -> {todo, problems ++ ["line #{n}: no Cell #{cell} (spawn it on an earlier line)"], cells}
       existing == nil -> {todo ++ [command], problems, cells}
       same?.(existing) -> {todo, problems, cells}
-      true -> {todo, problems ++ ["line #{n}: #{what} exists and is wired differently; nothing takes a wire away, so it is left as it is"], cells}
+      true -> {todo, problems ++ ["line #{n}: #{what} exists and is wired differently, so it is left as it is (mx unwire cuts it)"], cells}
     end
   end
 
@@ -134,6 +134,10 @@ defmodule Mixtape.Layout do
       {:ok, data} -> JSON.decode!(data)
       _ -> %{"in" => %{}, "out" => %{}}
     end
+  end
+
+  defp live(root, cell, way, name) do
+    with {_, w} <- Mixtape.Wires.live(wires(root, cell)[way], name), do: w
   end
 
   # Limits the layout states and the Cell does not have: set them (the Cell is started again to take them).

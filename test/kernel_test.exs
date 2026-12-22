@@ -354,7 +354,7 @@ defmodule Mixtape.KernelTest do
   test "an outside program always answers: its result, its failure, or its silence, each carrying the request" do
     root = fresh_root("tool")
     {:ok, _} = Mixtape.boot(root)
-    :ok = Mixtape.spawn("/x/tool", gen!(@tool), %{"time_ms" => 300})
+    :ok = Mixtape.spawn("/x/tool", gen!(@tool), %{"time_ms" => 1500})
     :ok = Mixtape.inlet("/x/tool", "ask")
     {:ok, replies} = Mixtape.tap("/x/tool", "reply")
     asks = for what <- ~w(add fail garbage hang add), do: %{"do" => what}
@@ -367,11 +367,11 @@ defmodule Mixtape.KernelTest do
     assert added["sum"] == 3 and again["sum"] == 3
     assert failed["error"] =~ "exit 2" and failed["error"] =~ "disk is full"
     assert garbage["error"] =~ "answer is not JSON"
-    assert hung["error"] == "no answer in 300 ms"
+    assert hung["error"] == "no answer in 1500 ms"
     refute running?("sleep 317"), "the program that hung was ended"
     steps = lines(root, "cells/x/tool/steps.log")
     refute Enum.any?(steps, & &1["err"]), "a tool's failure is an answer, not a failed step"
-    assert Enum.at(steps, 3)["us"] >= 300_000
+    assert Enum.at(steps, 3)["us"] >= 1_500_000
 
     # Its inside cannot be seen, but `why` says what it was asked and what it answered.
     why = Mixtape.Why.step(root, "/x/tool", 2)

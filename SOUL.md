@@ -59,6 +59,14 @@ A log is append-only, but it does not have to be for ever. `keep_mb` bounds a Ce
 - A log belongs to the Cell whose directory it is in, and that Cell's limit decides. Whoever writes or follows it can only hold it back, up to what they need for their own recovery.
 - Sealing is one rename, after the commit that covers the file, and the name holds the line numbers. So there is no index that could disagree, and a boot has only the open files to bring back to the cut: how long it takes no longer depends on how long the system has run.
 
+- A **kept file** goes when its name is nowhere (`Mixtape.Unnamed`). Nobody counts references: holding the name is the capability, so looking for the name is the whole question, and it is asked of the files themselves. What makes it safe while names move is the order in which they are read.
+
+## Taking away
+
+- **A Log has one writer for as long as it exists.** So a wire that is cut is not used again: the same name wired anew is a new log and a new entry in `wires` (`Mixtape.Wires`), and what a step recorded keeps meaning what it meant.
+- **Cutting is closing a pipe.** What was sent is read to its end. The entries stay, marked `cut`, because recovery and `why` need them.
+- **Removing starts with one file, `removing`.** From the moment it is on the disk the directory is not a Cell; a start finishes what a crash cut short. A Cell that others are wired to is not removed, since cutting those wires is a decision about them.
+
 ## Choosing what to do next
 
 The whole is this journey: an agent builds a real app on Mixtape, runs it, and when something is slow or broken, finds where, sees why, fixes it while it runs, and proves the fix.
@@ -108,4 +116,5 @@ cells/shop/totals/
 - **An outside program that leaves its process group outlives its Cell.** Its Cell's death, a stop, or the next start after a crash ends the program and everything in its group (its shell writes the pid to `running` before it becomes the program). One that starts a session of its own has left on purpose, and is not followed.
 - **A step costs about 30 to 55 microseconds** on a busy Mac, measured; the program's own share was 0.5. Most of it is JSON and the checkpoint file. Fine for most work, slow for a hot path.
 - **An old line is read by scanning its file from the start.** A sealed file is 8 MB at most, so this no longer grows with the log.
-- **Kept files only grow.** Dropping files no line names any more is not built. (Logs are bounded by `keep_mb`.)
+- **A cut wire leaves a little behind.** Its entry in `wires` and its last file stay with the Cell for as long as the Cell is there: tens of bytes and up to one sealed file for each cut.
+- **Programs in `gen/` are never dropped**, not even ones no Cell has run for years.

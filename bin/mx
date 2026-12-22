@@ -12,6 +12,9 @@
 #   mx tap <cell> <output>                       an output written to a plain log
 #   mx follow <log> <cell> <input>               make any log an input of a Cell, read at its own pace: <log> is
 #                                                events (every Cell's), <cell>:steps | :events | :ctl | :out/<name> | :in/<name>
+#   mx unwire <cell> in/<input> | out/<output>   cut a wire, inlet, tap or follow: what is on it is still read, nothing more is
+#                                                written, and the name can be wired again (a wire can be cut at either end)
+#   mx rm <cell>                                 remove a Cell and its whole history; refused while others are wired to it
 #   mx send <cell> <input> '<json body>'         write one line to an inlet; answers once the line is safe from a crash
 #   mx apply <layout file>                       make the system match a layout: a file of spawn, inlet, tap, follow and wire lines,
 #                                                as you would type them. What is missing is made; a Cell whose program file changed
@@ -82,6 +85,8 @@ case "$cmd" in
   tap)    need $argc 3 "tap <cell> <output>"; ask "{\"op\":\"tap\",\"from\":\"$2\",\"out\":\"$3\"}" ;;
   follow) need $argc 4 "follow <log> <cell> <input>   (<log>: events | <cell>:steps | <cell>:events | <cell>:out/<name>)"
           ask "{\"op\":\"follow\",\"log\":\"$2\",\"to\":\"$3\",\"in\":\"$4\"}" ;;
+  unwire) need $argc 3 "unwire <cell> in/<input> | out/<output>"; ask "{\"op\":\"unwire\",\"cell\":\"$2\",\"what\":\"$3\"}" ;;
+  rm)     need $argc 2 "rm <cell>"; ask "{\"op\":\"rm\",\"cell\":\"$2\"}" ;;
   send)   need $argc 4 "send <cell> <input> '<json body>'   (mx map shows the inputs you can write)"
           ask "{\"op\":\"send\",\"to\":\"$2\",\"in\":\"$3\",\"body\":$4,\"sync\":true}" ;;
   n)      need $argc 2 "n <cell>"; ask "{\"op\":\"n\",\"cell\":\"$2\"}" ;;

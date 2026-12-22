@@ -170,12 +170,15 @@ defmodule Mixtape.Log do
     {have, new} =
       Mixtape.Flusher.replay(journal, cut["journal"] || 0, {have, %{}}, fn path, from, lines, {have, new} ->
         n = Map.get(have, path, 0)
+        # Of a Cell that was removed since.
+        lines = if Mixtape.Kernel.cell_there?(root, Mixtape.Forget.owner(path)), do: lines, else: []
+        from = if lines == [], do: n + 1, else: from
         if from > n + 1, do: raise("the journal goes on at line #{from} of #{path}, which has #{n}")
         lines = Enum.drop(lines, n - from + 1)
         {Map.put(have, path, n + length(lines)), Map.update(new, path, [lines], &[lines | &1])}
       end)
 
-    for {path, lines} <- new do
+    for {path, lines} <- new, Enum.any?(lines, &(&1 != [])) do
       file = Path.join(root, path)
       File.mkdir_p!(Path.dirname(file))
       :ok = Mixtape.Disk.append(file, for(batch <- Enum.reverse(lines), line <- batch, do: [line, ?\n]))

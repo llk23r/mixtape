@@ -68,6 +68,10 @@ mx follow /shop/a:steps /ops/w a     any log as an input of a Cell, read at its 
 mx send /shop/totals orders '{"sku":"a","qty":2}'        prints the id of the line it wrote
 ```
 
+**Taking away.** `mx unwire /shop/b in/orders` cuts a wire, an inlet or a followed log, and `mx unwire /shop/a out/totals` a wire or a tap (a wire can be cut at either end). It is like closing a pipe: nothing more can be written to it, and what is already on it is still read. The name can be wired again at once. It then has a new log, `orders~2`, so every log keeps one writer and the steps recorded before still mean the old one; the program goes on calling it `orders`.
+
+`mx rm /shop/b` removes a Cell, its whole history and the files it made, for good. It is refused while another Cell is wired to it, and says which wires to cut. A Cell in a directory below it stays.
+
 ## A system as one file
 
 The commands above can be kept in a layout file, one per line, as you would type them (program paths are relative to the file; `#` starts a comment):
@@ -79,7 +83,7 @@ tap   /shop/totals out
 wire  /shop/a later /shop/a wakes --delay 500
 ```
 
-`mx apply shop.layout` makes the system match it, and can be run again whenever the file or a program changes. What is missing is made. A Cell whose program file changed gets the new program while it runs, its state carried over (as `mx exec`; check it first with `mx try`). Limits that differ are set. Nothing is ever removed, and a wire that is there but leads elsewhere is reported and left, with exit 1. `mx plan shop.layout` prints the commands it would run and does nothing.
+`mx apply shop.layout` makes the system match it, and can be run again whenever the file or a program changes. What is missing is made. A Cell whose program file changed gets the new program while it runs, its state carried over (as `mx exec`; check it first with `mx try`). Limits that differ are set. `apply` never removes anything: a wire that is there but leads elsewhere is reported and left, with exit 1, and `mx unwire` and `mx rm` are yours to run. `mx plan shop.layout` prints the commands it would run and does nothing.
 
 ## Writing a program
 
@@ -151,7 +155,8 @@ mx limits /shop/totals '{"keep_mb": 1000}'  this one keeps more; null keeps ever
 - **What you give up**: `--rebuild` and the "from scratch" part of `mx try` need the whole history and are refused once its start is gone; a failed line that has gone cannot be retried (event `retry_gone`). An output line is kept by the Cell that reads it, so `mx try` cannot compare a step whose output has gone, and says how many.
 - **What is never dropped**: a line somebody has not read yet, and anything a recovery would need. If that keeps a Cell well over its limit, the event `over_keep` names who is holding it.
 - It is looked at once a second, so a Cell that writes very fast runs over by about a second's writing.
-- Files in `kept/` and programs in `gen/` do not count and are not dropped yet.
+- **Files in `kept/`** go when nothing that is still kept names them: no line, no Cell's state, no limit, no program (event `forgot_files`; looked at once a minute after something was dropped or a Cell removed). They do not count towards `keep_mb`. A name only counts written out in full, so a program that wants a file kept holds its whole name.
+- Programs in `gen/` are never dropped. They are small.
 
 ## Reading a line
 

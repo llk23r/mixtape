@@ -21,7 +21,7 @@ defmodule Mixtape.Tools do
   defp find(dir, path) do
     case File.ls(dir) do
       {:ok, names} ->
-        here = if "gen" in names and path != "", do: [path], else: []
+        here = if "gen" in names and "removing" not in names and path != "", do: [path], else: []
         subs = for name <- names, name not in ["in", "out", "files"], File.dir?(Path.join(dir, name)), do: find(Path.join(dir, name), path <> "/" <> name)
         here ++ List.flatten(subs)
 
@@ -48,6 +48,9 @@ defmodule Mixtape.Tools do
     if from >= first, do: Enum.slice(lines, (from - first)..(to - first)//1)
   end
 
+  @doc "The lines a step put on an output, or nil if they are no longer kept: `w` is the output's entry in `wires`."
+  def put(root, w, from, to), do: unless(w["gone"], do: span(root, w["log"], from, to))
+
   # Steps know their own number.
   defp last_n([]), do: 0
   defp last_n(steps), do: List.last(steps)["n"]
@@ -56,6 +59,8 @@ defmodule Mixtape.Tools do
   def cell_file(path, file), do: Path.join(["cells" | String.split(path, "/", trim: true)] ++ [file])
 
   defp wires(root, path), do: root |> Path.join(cell_file(path, "wires")) |> File.read!() |> JSON.decode!()
+  # What a program can write to now.
+  defp output_names(root, path), do: for({key, w} <- wires(root, path)["out"], !w["cut"], do: Mixtape.Wires.base(key))
   defp gen_of(root, path), do: root |> Path.join(cell_file(path, "gen")) |> File.read!() |> String.trim()
 
   # ------------------------------------------------------------------------ top
@@ -80,10 +85,11 @@ defmodule Mixtape.Tools do
       taken = Enum.reduce(steps, %{}, fn %{"in" => [wire, seq]}, acc -> Map.update(acc, wire, seq, &max(&1, seq)) end)
 
       waiting =
-        for {name, %{"log" => log}} <- wires(root, path)["in"], into: %{} do
-          # A line that is no longer kept was read.
-          {name, total(root, log) - max(Map.get(taken, name, 0), Mixtape.Segments.first(Path.join(root, log)) - 1)}
+        for {name, %{"log" => log} = w} <- wires(root, path)["in"], !w["gone"], into: %{} do
+          # A line that is no longer kept was read. One cut off is read to where it was cut.
+          {name, min(total(root, log), w["end"] || :infinity) - max(Map.get(taken, name, 0), Mixtape.Segments.first(Path.join(root, log)) - 1)}
         end
+        |> Map.reject(fn {name, left} -> left <= 0 and wires(root, path)["in"][name]["cut"] end)
 
       %{
         cell: path,
@@ -163,10 +169,10 @@ defmodule Mixtape.Tools do
   def print_map(root) do
     for path <- cells(root) do
       w = wires(root, path)
-      for {name, %{"from" => "door"}} <- w["in"], do: IO.puts("the outside (mx send)  ->  #{path} [#{name}]")
-      for {name, %{"follow" => true, "log" => log}} <- w["in"], do: IO.puts("#{log} (followed)  ->  #{path} [#{name}]")
+      for {name, %{"from" => "door"} = i} <- w["in"], !i["cut"], do: IO.puts("the outside (mx send)  ->  #{path} [#{name}]")
+      for {name, %{"follow" => true, "log" => log} = i} <- w["in"], !i["cut"], do: IO.puts("#{log} (followed)  ->  #{path} [#{name}]")
 
-      for {name, out} <- w["out"] do
+      for {name, out} <- w["out"], !out["cut"] do
         held = if out["delay"], do: ", each held back #{out["delay"]} ms", else: ""
         IO.puts("#{path} [#{name}]  ->  " <> if(out["to"], do: "#{out["to"]}   (lines in #{out["log"]}#{held})", else: "the log #{out["log"]}"))
       end
@@ -235,14 +241,15 @@ defmodule Mixtape.Tools do
     cand = program(root, candidate)
     begins = beginning(root, path)
     lanes = lanes(root, path)
-    outs = Map.new(wires(root, path)["out"], fn {name, %{"log" => log}} -> {name, root |> numbered(log) |> then(fn {first, lines} -> {first, List.to_tuple(lines)} end)} end)
+    # Lines whose reader was removed cannot be compared: as if none of them were kept.
+    outs = Map.new(wires(root, path)["out"], fn {name, %{"log" => log} = w} -> {name, if(w["gone"], do: {:infinity, []}, else: numbered(root, log)) |> then(fn {first, lines} -> {first, List.to_tuple(lines)} end)} end)
     at = max(Keyword.get(opts, :swap_at, max(n - 500, div(n, 2))), begins)
     handed = state_before(root, path, steps, lanes, at + 1)
     swap = replay(root, Enum.filter(steps, &(&1["n"] > at)), lanes, outs, handed, cand) |> Map.put(:at, at)
     fresh = if Keyword.get(opts, :fresh, true) and begins == 0, do: replay(root, steps, lanes, outs, Gen.init(cand), cand)
     takeover = takeover(root, path, steps, lanes, cand)
     used = Enum.uniq(swap.outputs ++ takeover.outputs ++ if(fresh, do: fresh.outputs, else: []))
-    unwired = used -- Map.keys(outs)
+    unwired = used -- output_names(root, path)
     %{cell: path, candidate: Gen.hash(source(root, candidate)), recorded_steps: n - begins, begins: begins, takeover: takeover, swap: swap, fresh: fresh, unwired: unwired}
   end
 
@@ -354,7 +361,7 @@ defmodule Mixtape.Tools do
 
       if from < first,
         do: {:halt, nil},
-        else: {:cont, Map.put(acc, name, for(k <- from..to//1, k - first < tuple_size(lines), do: elem(lines, k - first)["body"]))}
+        else: {:cont, Map.put(acc, Mixtape.Wires.base(name), for(k <- from..to//1, k - first < tuple_size(lines), do: elem(lines, k - first)["body"]))}
     end)
   end
 
@@ -538,7 +545,7 @@ defmodule Mixtape.Tools do
       end
 
     outputs =
-      for {name, %{"log" => log}} <- w["out"], into: %{} do
+      for {name, %{"log" => log} = o} <- w["out"], !o["gone"], into: %{} do
         ls = lines(root, log)
         parents = Enum.map(ls, & &1["p"])
         {name, %{lines: length(ls), shared_parent: length(parents) - length(Enum.uniq(parents))}}
@@ -574,11 +581,11 @@ defmodule Mixtape.Tools do
   def whatif(root, path, candidate, body, wire \\ nil) do
     %{n: n, state: state} = state(root, path)
     w = wires(root, path)
-    wire = wire || w["in"] |> Map.keys() |> Enum.sort() |> hd()
+    wire = wire || for({key, i} <- w["in"], !i["cut"], do: key) |> Enum.sort() |> hd()
     prog = program(root, candidate || gen_of(root, path))
     rec = %{"at" => System.system_time(:millisecond), "n" => n + 1, "in" => [wire, 0]}
     {out, _state, _us, red} = run(root, prog, state, %{"body" => body, "id" => "whatif", "t" => "whatif"}, rec)
-    unwired = if is_list(out), do: Enum.uniq(Enum.map(out, &hd/1)) -- Map.keys(w["out"]), else: []
+    unwired = if is_list(out), do: Enum.uniq(Enum.map(out, &hd/1)) -- output_names(root, path), else: []
     %{cell: path, after_step: n, wire: wire, outputs: out, reductions: red, unwired: unwired}
   end
 
@@ -634,7 +641,7 @@ defmodule Mixtape.Tools do
 
   defp hop(root, path, w, wire, seq, line, rec) do
     sent =
-      for {name, [from, to]} <- rec["out"] || %{}, out = w["out"][name], {sent, k} <- Enum.with_index(span(root, out["log"], from, to) || [], from) do
+      for {name, [from, to]} <- rec["out"] || %{}, out = w["out"][name], {sent, k} <- Enum.with_index(put(root, out, from, to) || [], from) do
         %{output: name, to: out["to"] || out["log"], line: k, body: sent["body"]}
       end
 
@@ -712,7 +719,7 @@ defmodule Mixtape.Tools do
 
   @doc false
   def lanes(root, path) do
-    Map.new(wires(root, path)["in"], fn {name, %{"log" => log}} -> {name, root |> numbered(log) |> then(fn {first, lines} -> {log, first, List.to_tuple(lines)} end)} end)
+    Map.new(wires(root, path)["in"], fn {name, %{"log" => log} = w} -> {name, if(w["gone"], do: {:infinity, []}, else: numbered(root, log)) |> then(fn {first, lines} -> {log, first, List.to_tuple(lines)} end)} end)
   end
 
   @doc "The step a Cell's history begins after: 0, or a later checkpoint if `keep_mb` let the start go."
@@ -721,7 +728,7 @@ defmodule Mixtape.Tools do
   @doc false
   def input(lanes, %{"in" => [wire, seq]}) do
     {log, first, lines} = lanes[wire]
-    if seq < first, do: raise(ArgumentError, "line #{seq} of input #{wire} is no longer kept: the limit keep_mb let it go")
+    if seq < first, do: raise(ArgumentError, "line #{seq} of input #{wire} is no longer kept: the limit keep_mb let it go, or the Cell whose log it was is removed")
     Mixtape.Log.envelope(elem(lines, seq - first), log, seq)
   end
 

@@ -18,20 +18,21 @@ defmodule Mixtape.Cell do
   step cost.
   """
 
-  alias Mixtape.{Forget, Gen, Log}
+  alias Mixtape.{Forget, Gen, Log, Wires}
   alias Mixtape.Kernel, as: K
 
   # Slots of one Cell. The kernel owns them, so they outlive the Cell's process.
   @started 1
   @armed 2
   @awake 3
+  # Which input, by its name: a position would move when an input is added.
   @infl_wire 4
   @infl_seq 5
   @attempts 6
   @n 7
   @well 8
 
-  defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, rr: 0, since: 0, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0, cks: [], anchor: nil, again: [], marks: [], sealed: nil, anchored: nil]
+  defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, ends: %{}, names: %{}, rr: 0, since: 0, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0, cks: [], anchor: nil, again: [], marks: [], sealed: nil, anchored: nil]
 
   @doc false
   def run(path) do
@@ -54,16 +55,20 @@ defmodule Mixtape.Cell do
 
     # An input is a wire (this Cell is the one reader that moves its position) or a
     # followed log (any log, read at this Cell's own pace, holding nobody back).
-    ins = cfg.wires["in"] |> Enum.sort() |> Enum.map(fn {name, w} -> {name, Log.open(w["log"]), w["follow"] == true} end) |> List.to_tuple()
+    ins = cfg.wires["in"] |> Enum.reject(fn {_, w} -> w["gone"] end) |> Enum.sort() |> Enum.map(fn {name, w} -> {name, Log.open(w["log"]), w["follow"] == true} end) |> List.to_tuple()
 
     for {_, log, follow} <- Tuple.to_list(ins) do
       if follow, do: Log.add_follower(log, st.path), else: Log.has_reader(log)
     end
-    outs = Map.new(cfg.wires["out"], fn {name, w} -> {name, %{log: Log.open(w["log"]), to: w["to"], cap: w["cap"], delay: w["delay"]}} end)
+    # The log of an output that is gone went with its reader: there is nobody to write to.
+    outs = Map.new(cfg.wires["out"], fn {name, w} -> {name, %{log: if(!w["gone"], do: Log.open(w["log"])), to: w["to"], cap: w["cap"], delay: w["delay"]}} end)
+    names = for {key, w} <- cfg.wires["out"], !w["cut"], into: %{}, do: {Wires.base(key), key}
+    # A followed log goes on after it was cut from here: read as far as it went then.
+    ends = for {name, %{"end" => last}} <- cfg.wires["in"], into: %{}, do: {name, last}
     # Inputs whose wire holds each line back, and for how long.
     delays = for {name, %{"delay" => ms}} <- cfg.wires["in"], is_integer(ms), into: %{}, do: {name, ms}
 
-    %{st | gen: cfg.gen, mod: Gen.load(cfg.gen), limits: cfg.limits, ins: ins, outs: outs, delays: delays, steps: Log.open(K.rel(st.path, "steps.log"))}
+    %{st | gen: cfg.gen, mod: Gen.load(cfg.gen), limits: cfg.limits, ins: ins, outs: outs, names: names, ends: ends, delays: delays, steps: Log.open(K.rel(st.path, "steps.log"))}
   end
 
   # ------------------------------------------------------------------ recovery
@@ -107,7 +112,9 @@ defmodule Mixtape.Cell do
           # gets here only when its answer never reached the wire: it is asked again.
           env = line(log, seq)
           {{:ok, state, outs}, _us, _red} = run(st, prog, env, rec["at"], i, name)
-          {:ok, lines, ranges, pos} = plan(st, i, env, outs, rec["at"])
+          # Its names mean what they meant then.
+          then = for {key, _} <- rec["out"], into: st.names, do: {Wires.base(key), key}
+          {:ok, lines, ranges, pos} = plan(%{st | names: then}, i, env, outs, rec["at"])
 
           # Run again, a step must write what it wrote the first time. If a line is
           # already there and differs, the program is not repeatable.
@@ -135,7 +142,9 @@ defmodule Mixtape.Cell do
     K.event(st.path, Map.put(detail, "ev", "diverged"))
   end
 
-  defp answered?(st, rec), do: Enum.all?(rec["out"], fn {out, [_, to]} -> Log.len(st.outs[out].log) >= to end)
+  defp answered?(st, rec), do: Enum.all?(rec["out"], fn {out, [_, to]} -> gone?(st, out) or Log.len(st.outs[out].log) >= to end)
+
+  defp gone?(st, out), do: st.outs[out] == nil or st.outs[out].log == nil
 
   # A step that was running when the last process died left no record. The kernel
   # counts a death against that input only if the process died inside the program.
@@ -145,8 +154,9 @@ defmodule Mixtape.Cell do
     idx = :atomics.get(st.slots, @infl_wire)
     seq = :atomics.get(st.slots, @infl_seq)
 
-    with true <- idx > 0 and seq > 0 and idx <= tuple_size(st.ins),
-         {name, log, _} = input = elem(st.ins, idx - 1),
+    with at when at != nil <- Enum.find_index(Tuple.to_list(st.ins), fn {name, _, _} -> mark_of(name) == idx end),
+         {name, log, _} = input = elem(st.ins, at),
+         true <- seq > 0,
          true <- seq > done(st, input) do
       deaths = :atomics.get(st.slots, @attempts)
 
@@ -165,9 +175,9 @@ defmodule Mixtape.Cell do
               fail(st, st.n + 1, name, seq, now, 0, 0, why)
           end
 
-        finish(st, st.n + 1, seq, idx - 1)
+        finish(st, st.n + 1, seq, at)
       else
-        %{st | redo: {name, log, seq, idx - 1}}
+        %{st | redo: {name, log, seq, at}}
       end
     else
       _ ->
@@ -176,6 +186,8 @@ defmodule Mixtape.Cell do
         st
     end
   end
+
+  defp mark_of(name), do: :erlang.phash2(name) + 1
 
   # The newest checkpoint recovery can start from. Steps after it are run again and
   # write any outputs that are missing, but the steps it covers are not, so every
@@ -206,7 +218,7 @@ defmodule Mixtape.Cell do
 
   # Is everything a checkpoint counts there: on the wires, or (safe) on disk in a
   # committed cut?
-  defp there?(st, ck, reach), do: ck.n <= reach.(st.steps) and Enum.all?(ck.pos, fn {out, p} -> st.outs[out] == nil or reach.(st.outs[out].log) >= p end)
+  defp there?(st, ck, reach), do: ck.n <= reach.(st.steps) and Enum.all?(ck.pos, fn {out, p} -> gone?(st, out) or reach.(st.outs[out].log) >= p end)
   defp safe?(st, ck), do: there?(st, ck, fn log -> Log.committed(log) end)
 
   # ---------------------------------------------------------------------- loop
@@ -381,7 +393,7 @@ defmodule Mixtape.Cell do
     idx = rem(rr + tried, tuple_size(ins))
     {name, log, _} = input = elem(ins, idx)
     done = done(st, input)
-    if done < Log.len(log) and wait(st, name, log, done + 1) <= 0, do: {name, log, done + 1, idx}, else: pick(st, rr, tried + 1)
+    if done < Log.len(log) and done < Map.get(st.ends, name, :infinity) and wait(st, name, log, done + 1) <= 0, do: {name, log, done + 1, idx}, else: pick(st, rr, tried + 1)
   end
 
   # A wire with a delay holds each line back: it is read no earlier than `delay` ms
@@ -442,7 +454,7 @@ defmodule Mixtape.Cell do
   # ---------------------------------------------------------------------- step
 
   defp step(st, name, log, seq, idx) do
-    :atomics.put(st.slots, @infl_wire, idx + 1)
+    :atomics.put(st.slots, @infl_wire, mark_of(name))
     :atomics.put(st.slots, @infl_seq, seq)
     env = line(log, seq)
     now = System.system_time(:millisecond)
@@ -547,7 +559,7 @@ defmodule Mixtape.Cell do
 
   @doc false
   def call(mod, state, env, now, n, wire, root \\ :persistent_term.get(:mx_root)) do
-    ctx = %{now: now, n: n, wire: wire, id: env["id"], trace: env["t"], cell: Process.get(:mx_cell), read: &Mixtape.Kept.read(root, &1)}
+    ctx = %{now: now, n: n, wire: Wires.base(wire), id: env["id"], trace: env["t"], cell: Process.get(:mx_cell), read: &Mixtape.Kept.read(root, &1)}
 
     try do
       case mod.step(state, env["body"], ctx) do
@@ -585,8 +597,9 @@ defmodule Mixtape.Cell do
   defp plan(st, n, env, outs, now) do
     Enum.reduce_while(outs, {:ok, [], %{}, st.pos, 0}, fn
       {name, body}, {:ok, lines, ranges, pos, k} when is_binary(name) ->
-        p = Map.get(pos, name, 0) + 1
-        wire = st.outs[name]
+        key = Map.get(st.names, name, name)
+        p = Map.get(pos, key, 0) + 1
+        wire = if is_map_key(st.names, name), do: st.outs[key]
         head = %{"id" => "#{st.path}:#{n}:#{k}", "t" => env["t"], "p" => env["id"], "from" => st.path, "n" => n, "body" => body}
         # A line on a wire with a delay says when it was written: the step's recorded
         # time, so a step run again in recovery writes the same line.
@@ -600,8 +613,8 @@ defmodule Mixtape.Cell do
             {:halt, {:error, why}}
 
           {wire, {:ok, line}} ->
-            ranges = Map.update(ranges, name, [p, p], fn [from, _] -> [from, p] end)
-            {:cont, {:ok, [{wire, p, line} | lines], ranges, Map.put(pos, name, p), k + 1}}
+            ranges = Map.update(ranges, key, [p, p], fn [from, _] -> [from, p] end)
+            {:cont, {:ok, [{wire, p, line} | lines], ranges, Map.put(pos, key, p), k + 1}}
         end
 
       other, _acc ->
@@ -623,6 +636,8 @@ defmodule Mixtape.Cell do
 
   # Returns the lines that were already there with other content: `{output, line, was, now}`.
   defp write_outputs(st, lines) do
+    lines = Enum.reject(lines, fn {wire, _, _} -> wire.log == nil end)
+
     differ =
       for {wire, p, line} <- lines, reduce: [] do
         acc ->

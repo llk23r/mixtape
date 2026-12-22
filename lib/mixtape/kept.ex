@@ -10,6 +10,12 @@ defmodule Mixtape.Kept do
   on disk fails the step and never changes a result.
   """
 
+  @doc "At a boot: what a crash left half kept."
+  def tidy(root) do
+    with {:ok, names} <- File.ls(Path.join(root, "kept")), do: for(name <- names, byte_size(name) != 64, do: File.rm(file(root, name)))
+    :ok
+  end
+
   @doc "Where a kept file is."
   def file(root, name), do: Path.join([root, "kept", name])
 
@@ -17,6 +23,7 @@ defmodule Mixtape.Kept do
   def put(root, bytes) do
     name = name(bytes)
     file = file(root, name)
+    Mixtape.Unnamed.fresh(name)
 
     unless File.read(file) == {:ok, bytes} do
       Mixtape.Disk.mkdir(Path.dirname(file))

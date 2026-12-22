@@ -22,12 +22,15 @@ defmodule Mixtape.Forget do
 
   If that keeps a Cell well over its limit for more than a moment, an event `over_keep` says who is holding it.
 
+  A kept file (`Mixtape.Kept`) goes when nothing that is still kept names it
+  (`Mixtape.Unnamed`), looked at once a minute if anything was dropped since.
+
   This is the one process that drops files. Asking it to hold something, and its
   dropping something, therefore never overlap.
   """
   use GenServer
 
-  alias Mixtape.{Disk, Log, Segments}
+  alias Mixtape.{Disk, Log, Segments, Unnamed}
   alias Mixtape.Kernel, as: K
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -41,8 +44,22 @@ defmodule Mixtape.Forget do
   @doc "Is a Cell's whole history still there? Ask after writing down a rebuild: from then on nothing of it is dropped."
   def whole?(cell), do: GenServer.call(__MODULE__, {:whole, cell}, 60_000)
 
+  @doc "How far a Cell is done with an input for good: no recovery reads it again."
+  def reached(cell, input), do: GenServer.call(__MODULE__, {:reached, cell, input}, 60_000)
+
+  @doc "A Cell is being removed. When this returns nothing here looks at its files any more."
+  def remove(cell), do: GenServer.call(__MODULE__, {:remove, cell}, 60_000)
+
   @doc "Look now instead of at the next turn. Returns when done."
   def now, do: GenServer.call(__MODULE__, :now, 60_000)
+
+  @doc "The system stops: when this returns, nothing is looked at or dropped any more."
+  def rest, do: GenServer.call(__MODULE__, :rest, 60_000)
+
+  @doc "Drop the kept files nothing names, now."
+  def unnamed do
+    with :again <- GenServer.call(__MODULE__, :unnamed, :infinity), do: unnamed()
+  end
 
   @doc "What is wrong with a `keep_mb`, or nil."
   def problem(%{"keep_mb" => mb}) when not is_nil(mb) and not (is_number(mb) and mb > 0), do: "keep_mb is a number of megabytes above 0, or null to keep everything"
@@ -95,8 +112,13 @@ defmodule Mixtape.Forget do
 
   @impl true
   def init(opts) do
-    st = %{anchors: %{}, holds: %{}, stuck: %{}, every: Keyword.get(opts, :forget_ms, 1000)}
+    # `dropped`: something went since the last look for unnamed files, so there may be some.
+    # `looking`: who looks for them now, and whether nothing may be dropped until it has.
+    st = %{anchors: %{}, holds: %{}, stuck: %{}, every: Keyword.get(opts, :forget_ms, 1000), kept_ms: Keyword.get(opts, :kept_ms, 60_000), dropped: true, looking: nil, still: false, asked: []}
+    Process.flag(:trap_exit, true)
+    Unnamed.tables()
     Process.send_after(self(), :look, st.every)
+    Process.send_after(self(), :unnamed, st.kept_ms)
     {:ok, st}
   end
 
@@ -112,11 +134,22 @@ defmodule Mixtape.Forget do
   end
 
   def handle_call({:whole, cell}, _from, st) do
-    logs = [K.rel(cell, "steps.log") | for({_, w} <- wires(cell)["in"], do: w["log"])]
-    {:reply, Enum.all?(logs, &(first(&1) == 1)), st}
+    ins = for {_, w} <- wires(cell)["in"], do: w
+    {:reply, not Enum.any?(ins, & &1["gone"]) and Enum.all?([K.rel(cell, "steps.log") | Enum.map(ins, & &1["log"])], &(first(&1) == 1)), st}
   end
 
+  def handle_call({:reached, cell, input}, _from, st), do: {:reply, through(st, {cell, :cur, input}), st}
+
+  def handle_call({:remove, cell}, _from, st) do
+    st = give_up(st)
+    Unnamed.forget_all()
+    {:reply, :ok, %{st | anchors: Map.delete(st.anchors, cell), holds: Map.delete(st.holds, cell), stuck: Map.delete(st.stuck, cell), dropped: true}}
+  end
+
+  # The system stops: look at nothing from here on.
+  def handle_call(:rest, _from, st), do: {:reply, :ok, %{give_up(st) | still: true}}
   def handle_call(:now, _from, st), do: {:reply, :ok, look(st)}
+  def handle_call(:unnamed, from, st), do: {:noreply, unnamed(%{st | asked: [from | st.asked]})}
 
   @impl true
   def handle_info(:look, st) do
@@ -125,7 +158,59 @@ defmodule Mixtape.Forget do
     {:noreply, st}
   end
 
+  # Only where something can have lost its last name: everything is kept otherwise.
+  def handle_info(:unnamed, st) do
+    Process.send_after(self(), :unnamed, st.kept_ms)
+    due? = st.dropped and not st.still and :ets.whereis(:mx_keep) != :undefined and File.dir?(Path.join(root(), "kept"))
+    {:noreply, if(due?, do: unnamed(st), else: st)}
+  end
+
+  # It has read what there was. From here until it is done nothing is dropped.
+  def handle_info({:unnamed, pid, :ready}, %{looking: pid} = st) do
+    send(pid, :go)
+    {:noreply, %{st | still: true, dropped: false}}
+  end
+
+  def handle_info({:unnamed, pid, found}, %{looking: pid} = st) do
+    st =
+      case found do
+        {:ok, names} ->
+          sizes = for name <- names, size = bytes(Mixtape.Kept.file(root(), name)), Unnamed.drop(root(), name), do: size
+          if sizes != [], do: K.note(%{"ev" => "forgot_files", "files" => length(sizes), "mb" => mb(Enum.sum(sizes))})
+          st
+
+        # The disk refuses just now: another time.
+        _ ->
+          %{st | dropped: true}
+      end
+
+    for from <- st.asked, do: GenServer.reply(from, :ok)
+    {:noreply, %{st | looking: nil, still: false, asked: []}}
+  end
+
+  def handle_info({:EXIT, pid, why}, %{looking: pid} = st) when why != :normal, do: {:stop, why, st}
+  # Its parent ends it with the rest of the system.
+  def handle_info({:EXIT, _pid, why}, st) when why in [:shutdown], do: {:stop, why, st}
+  def handle_info(_other, st), do: {:noreply, st}
+
+  defp unnamed(%{looking: nil} = st), do: %{st | looking: Unnamed.start(root())}
+  defp unnamed(st), do: st
+
+  # A Cell is going away under it: end it, and look another time.
+  defp give_up(%{looking: nil} = st), do: st
+
+  defp give_up(%{looking: pid} = st) do
+    Process.exit(pid, :kill)
+    receive(do: ({:EXIT, ^pid, _} -> :ok))
+    for from <- st.asked, do: GenServer.reply(from, :again)
+    %{st | looking: nil, still: false, asked: [], dropped: true}
+  end
+
+  defp root, do: :persistent_term.get(:mx_root)
+
   # ---------------------------------------------------------------------- looking
+
+  defp look(%{still: true} = st), do: st
 
   defp look(st) do
     # Started before the kernel, so that no Cell's word is missed: there may be nothing yet.
@@ -134,7 +219,8 @@ defmodule Mixtape.Forget do
       others = others(cells)
       st = Enum.reduce(cells, st, fn cell, st -> if(b = budget(cell), do: look_at(st, cell, b, others), else: st) end)
       if b = budget("/"), do: tidy_events(st, b, others)
-      st
+      # Told by whatever dropped something just now.
+      if Process.delete(:mx_dropped), do: %{st | dropped: true}, else: st
     else
       st
     end
@@ -148,7 +234,7 @@ defmodule Mixtape.Forget do
   end
 
   defp needs(cell, w) do
-    for({name, o} <- w["out"], do: {o["log"], {cell, :pos, name}}) ++ for({name, %{"follow" => true} = i} <- w["in"], do: {i["log"], {cell, :cur, name}})
+    for({name, o} <- w["out"], !o["gone"], do: {o["log"], {cell, :pos, name}}) ++ for({name, %{"follow" => true} = i} <- w["in"], !i["gone"], do: {i["log"], {cell, :cur, name}})
   end
 
   defp look_at(st, cell, budget, others) do
@@ -198,6 +284,7 @@ defmodule Mixtape.Forget do
       {_, {:start, n}} ->
         # The new beginning is on the disk before the old one goes.
         if K.sync_checkpoint(dir, n) do
+          Process.put(:mx_dropped, true)
           for k <- K.checkpoints(dir), k < n, do: Disk.rm(Path.join(dir, "state.#{k}"))
           Disk.sync_dir(dir)
           K.event(cell, %{"ev" => "forgot", "steps_up_to" => n})
@@ -243,10 +330,10 @@ defmodule Mixtape.Forget do
 
   # How far the others are done with a log. Nobody else: as far as it goes.
   defp floor(st, log, others) do
-    others |> Map.get(log, []) |> Enum.map(&reached(st, &1)) |> Enum.min(fn -> :infinity end)
+    others |> Map.get(log, []) |> Enum.map(&through(st, &1)) |> Enum.min(fn -> :infinity end)
   end
 
-  defp reached(st, {cell, which, name}) do
+  defp through(st, {cell, which, name}) do
     case st.anchors[cell] do
       nil -> 0
       anchor -> anchor |> Map.fetch!(which) |> Map.get(name, 0)
@@ -277,6 +364,8 @@ defmodule Mixtape.Forget do
   defp drop(log, count) do
     gone = log |> droppable() |> Enum.take(count)
 
+    if gone != [], do: Process.put(:mx_dropped, true)
+
     for {_, to, path} <- gone do
       Log.dropped(log, to)
       :ok = Disk.rm(path)
@@ -288,7 +377,7 @@ defmodule Mixtape.Forget do
   defp holders(st, cell, dir, others) do
     logs = [K.rel(cell, "steps.log") | side_logs(cell, dir)] ++ for({_, w} <- wires(cell)["in"], w["follow"] != true, do: w["log"])
 
-    for(log <- logs, {_, to, _} <- log |> Log.file() |> Segments.sealed() |> Enum.take(1), {who, _, _} = need <- Map.get(others, log, []), reached(st, need) < to, do: who)
+    for(log <- logs, {_, to, _} <- log |> Log.file() |> Segments.sealed() |> Enum.take(1), {who, _, _} = need <- Map.get(others, log, []), through(st, need) < to, do: who)
     |> Enum.uniq()
     |> then(&if(&1 == [], do: [cell], else: &1))
   end
