@@ -40,7 +40,8 @@ What an outside program is set up with is the limit `env`: its parent gives it, 
 6. **Control is a line in a log.** Every command is written to the Cell's `ctl.log` before it takes effect.
 7. **Stopping is killing.** There is no graceful path, because none is needed.
 8. **The edge always answers.** Every request to an outside program gets exactly one reply, carrying the request: its result, its failure, or "no answer in time". The world cannot be replayed, so an answered request is never run again; one whose answer was lost is asked again under the same id.
-9. **Mechanism, not policy.** The kernel runs, records, limits and kills. Deciding what to do about a failure belongs to ordinary Cells and tools that read the logs.
+9. **The kernel runs no program's code.** Building a program and taking its first state run code that can fail, loop or grow, so they happen in a bounded process of their own (`Mixtape.Gen`), and a step in its Cell. What every Cell depends on never waits for one program.
+10. **Mechanism, not policy.** The kernel runs, records, limits and kills. Deciding what to do about a failure belongs to ordinary Cells and tools that read the logs.
 
 ## The disk
 
@@ -100,6 +101,8 @@ The real app is **ujl-manager** (not public yet), which keeps a product's journe
 
 ## Working on Mixtape
 
+What several modules must agree on is written once and used from there: the limits (`Mixtape.Limits`), the counters in memory (`Mixtape.Slots`), the names a Cell's directory uses (`@own` in the kernel). A second copy is a fault waiting for the first change.
+
 `bin/guards` runs every guard under a time and memory limit (about a minute). Each guard ships with a mutant that makes it fail; when you add a guard, check that it can fail.
 
 A guard measures what it is about, not the neighbours: every time limit is multiplied by how much busier the machine is than it has cores, measured at the start (1 to 8, printed when above 1). A limit that tells two behaviours apart by time scales both sides, or compares clocks, so the allowance never lets one pass for the other.
@@ -115,7 +118,7 @@ Guards are short and exact. A soak is long and rough, and finds what they miss: 
 ```
 cells/shop/totals/
   gen          hash of its current program
-  limits       time_ms, heap_mb, attempts, ckpt, keep_mb, chaos, stay, env
+  limits       what its parent set for it (the module `Mixtape.Limits` lists them)
   wires        named inputs and outputs, and the log behind each
   state.N      checkpoint after step N
   steps.log    one line per step: input, program, cost, outputs
@@ -134,7 +137,7 @@ cells/shop/totals/
 - **A power cut is guarded by a model of a disk, not by pulling plugs.** The model takes back, tears or zeroes whatever was not synced. A disk that lies about a sync is beyond it. On macOS a sync is the system's `fsync`, which leaves the data in the drive's own cache; on Linux it reaches the drive.
 - **A line accepted in the last flush (about 20 ms) can be lost in a crash.** `mx send` waits until its line is safe; a client of the door passes `"sync": true`, or sends `sync` after a batch.
 - **After a crash, recovery may start further back than it needs to.** Three checkpoints are kept; if the disk is more than three behind, recovery starts from an older one. Still exact, only slower.
-- **Repeatability is checked, not proven.** Steps are run twice now and then, and recovery compares each line it rewrites, so a program that reads the clock or draws random numbers is caught. A program can call only what computes, so what is left is a result that depends on something only a new VM changes (the order of a map with atom keys can, P9); the checks stay for that.
+- **Repeatability is checked, not proven.** Steps are run twice now and then, and recovery compares each line it rewrites, so a program that reads the clock or draws random numbers is caught at its first steps, unless the two runs happen to agree. A result that depends on something only a new VM changes (the order of a map with atom keys can, P9) shows at the next recovery.
 - **One delay per wire.** The delay is set when the wire is made, and cannot be changed after. A Cell that needs two different waits has two wires, or counts rounds of one.
 - **An outside program that leaves its process group outlives its Cell.** Its Cell's death, a stop, or the next start after a crash ends the program and everything in its group (its shell writes the pid to `running` before it becomes the program). One that starts a session of its own has left on purpose, and is not followed.
 - **A step costs about 30 to 55 microseconds** on a busy Mac, measured; the program's own share was 0.5. Most of it is JSON and the checkpoint file. Fine for most work, slow for a hot path.
@@ -143,4 +146,5 @@ cells/shop/totals/
 - **A cut wire leaves a little behind.** Its entry in `wires` and its last file stay with the Cell for as long as the Cell is there: tens of bytes and up to one sealed file for each cut.
 - **One copy, and a person to go on with it.** There can be one copy at a time, and nothing here decides that the machine is dead. After going on with it there is no copy until one is set up again, from the start: kept files and sealed logs are sent again then.
 - **Outside programs are walled only on macOS.** Linux has the means (namespaces, Landlock, `bwrap`) and none is used yet: there a program runs as the system's user and could rewrite its files, and each start says so (`unwalled`). On both, the world outside the system is open to it, as it must be.
+- **The memory bound is one Cell's, and knows the machine, not a container.** A Cell that says nothing may hold half of the machine's memory, so one runaway step stops alone; several large ones at once can still be too much together. In a container smaller than its machine, set `heap_mb`.
 - **Programs in `gen/` are never dropped**, not even ones no Cell has run for years.

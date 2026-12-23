@@ -31,6 +31,10 @@ def step(state, %{"ev" => "over_time", "cell" => cell} = e, %{wire: "events"}) d
   say(state, {cell, "over_time", program(state, cell)}, cell, "over_time", "#{cell} ran past its time limit (#{e["ms"]} ms against #{e["limit"]} ms) and was stopped.", "mx events #{cell}")
 end
 
+def step(state, %{"ev" => "over_memory", "cell" => cell} = e, %{wire: "events"}) do
+  say(state, {cell, "over_memory", program(state, cell)}, cell, "over_memory", "#{cell} needed more memory than it may hold (#{e["limit"]} MB) and was stopped. If the program is right, raise its limit and take the line again (mx retry #{cell} failed).", "mx limits #{cell} '{\"heap_mb\": #{2 * e["limit"]}}'")
+end
+
 def step(state, %{"ev" => ev, "cell" => cell} = e, %{wire: "events"}) when ev in ["nondeterministic", "diverged"] do
   say(state, {cell, "unrepeatable", program(state, cell)}, cell, "unrepeatable", "#{cell} gave two different results for the same input at step #{e["n"]}, so replay, mx why and mx try cannot be trusted for it. Its program must use ctx.now for the time and no random numbers.", "mx events #{cell}")
 end

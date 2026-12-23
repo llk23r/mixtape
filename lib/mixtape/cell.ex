@@ -18,19 +18,17 @@ defmodule Mixtape.Cell do
   step cost.
   """
 
-  alias Mixtape.{Forget, Gen, Log, Wires}
+  alias Mixtape.{Forget, Gen, Log, Slots, Wires}
   alias Mixtape.Kernel, as: K
 
-  # Slots of one Cell. The kernel owns them, so they outlive the Cell's process.
-  @started 1
-  @armed 2
-  @awake 3
-  # Which input, by its name: a position would move when an input is added.
-  @infl_wire 4
-  @infl_seq 5
-  @attempts 6
-  @n 7
-  @well 8
+  @started Slots.cell(:started)
+  @armed Slots.cell(:armed)
+  @awake Slots.cell(:awake)
+  @infl_wire Slots.cell(:infl_wire)
+  @infl_seq Slots.cell(:infl_seq)
+  @attempts Slots.cell(:attempts)
+  @n Slots.cell(:n)
+  @well Slots.cell(:well)
 
   defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, ends: %{}, names: %{}, rr: 0, since: 0, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0, cks: [], anchor: nil, again: [], marks: [], sealed: nil, anchored: nil]
 
@@ -48,10 +46,7 @@ defmodule Mixtape.Cell do
   defp configure(st) do
     cfg = K.config(st.path)
 
-    case cfg.limits["heap_mb"] do
-      nil -> :ok
-      mb -> Process.flag(:max_heap_size, %{size: div(mb * 1_048_576, 8), kill: true, error_logger: false})
-    end
+    bound(cfg.limits["heap_mb"])
 
     # An input is a wire (this Cell is the one reader that moves its position) or a
     # followed log (any log, read at this Cell's own pace, holding nobody back).
@@ -69,6 +64,21 @@ defmodule Mixtape.Cell do
     delays = for {name, %{"delay" => ms}} <- cfg.wires["in"], is_integer(ms), into: %{}, do: {name, ms}
 
     %{st | gen: cfg.gen, mod: Gen.load(cfg.gen), limits: cfg.limits, ins: ins, outs: outs, names: names, ends: ends, delays: delays, steps: Log.open(K.rel(st.path, "steps.log"))}
+  end
+
+  # Past this the VM ends the process, and says so (`Mixtape.Kernel.log/2`). What it holds
+  # outside its heap counts too: long strings, files it read.
+  defp bound(nil), do: :ok
+
+  defp bound(mb) do
+    size = %{size: div(mb * 1_048_576, :erlang.system_info(:wordsize)), kill: true, error_logger: true}
+
+    try do
+      Process.flag(:max_heap_size, Map.put(size, :include_shared_binaries, true))
+    rescue
+      # An older OTP counts only the heap.
+      ArgumentError -> Process.flag(:max_heap_size, size)
+    end
   end
 
   # ------------------------------------------------------------------ recovery
@@ -161,7 +171,7 @@ defmodule Mixtape.Cell do
          true <- seq > done(st, input) do
       deaths = :atomics.get(st.slots, @attempts)
 
-      if deaths >= Map.get(st.limits, "attempts", 3) do
+      if deaths >= st.limits["attempts"] do
         why = "killed #{deaths} times while running this input"
         now = System.system_time(:millisecond)
 
@@ -366,7 +376,7 @@ defmodule Mixtape.Cell do
   end
 
   defp fold(st, mod, upto) do
-    Enum.reduce(1..upto//1, {Gen.init(mod), 0, 0}, fn i, {state, ok, failed} ->
+    Enum.reduce(1..upto//1, {Gen.initial(mod), 0, 0}, fn i, {state, ok, failed} ->
       rec = Log.term(Log.read(st.steps, i))
 
       if rec["err"] do
@@ -484,8 +494,8 @@ defmodule Mixtape.Cell do
   defp check_repeatable(%{mod: {:exec, _}} = st, _env, _now, _n, _name, _result), do: st
 
   defp check_repeatable(st, env, now, n, name, result) do
-    first = Map.get(st.limits, "check_first", 100)
-    every = Map.get(st.limits, "check_every", 100)
+    first = st.limits["check_first"]
+    every = st.limits["check_every"]
 
     if st.ran < first or (every > 0 and rem(n, every) == 0) do
       {again, _us, _red} = run(st, st.mod, env, now, n, name)
@@ -553,7 +563,7 @@ defmodule Mixtape.Cell do
     checkpoint_if_due(%{st | n: n, redo: nil, retry_of: nil, rr: rem(idx + 1, tuple_size(st.ins)), since: st.since + 1})
   end
 
-  defp checkpoint_if_due(st), do: if(st.since >= Map.get(st.limits, "ckpt", 64), do: checkpoint(st), else: st)
+  defp checkpoint_if_due(st), do: if(st.since >= st.limits["ckpt"], do: checkpoint(st), else: st)
 
   # A failed step changes nothing: the program only computes, so there is nothing
   # to undo. The failure is recorded and the Cell moves on.

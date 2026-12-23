@@ -16,20 +16,55 @@ defmodule Mixtape.Gen do
   **An outside program** starts with `#!`. It is any executable script. The kernel
   runs it once per request (`Mixtape.Exec`) and writes its answer on the Cell's
   `reply` wire. It is how a Cell touches the world.
+
+  Building a program runs code (a macro, an attribute, its `init`), and anybody's code
+  can fail, loop or grow. So it is done by this process and never by the kernel, one
+  program at a time, each in a process of its own with 10 s and 256 MB: whoever asked
+  waits, and the system goes on.
   """
+  use GenServer
 
-  @doc "Store a program and return `{:ok, hash}`. The same text always gives the same hash."
-  def put(source) when is_binary(source), do: GenServer.call(Mixtape.Kernel, {:gen, source}, 30_000)
+  alias Mixtape.Disk
 
-  @doc "What to run for a hash: a module, or `{:exec, file}` for an outside program."
+  @build_ms 10_000
+  @build_mb 256
+
+  def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
+
+  @doc "Store a program and return `{:ok, hash}`, or why it cannot be one. The same text always gives the same hash."
+  def put(source) when is_binary(source), do: GenServer.call(__MODULE__, {:put, source}, :infinity)
+
+  @doc "What to run for a hash: a module, or `{:exec, file}` for an outside program. Built if it is not yet."
   def load(hash) do
+    with nil <- ready(hash), {:error, why} <- GenServer.call(__MODULE__, {:build, hash}, :infinity) do
+      raise ArgumentError, "program #{hash}: #{why}"
+    else
+      {:ok, program} -> program
+      program -> program
+    end
+  end
+
+  @doc "The same if it needs no building, or nil. It runs nothing of the program, so the kernel may ask."
+  def ready(hash) do
     mod = module(hash)
 
     cond do
       :erlang.function_exported(mod, :step, 3) -> mod
       File.exists?(file(hash, :exec)) -> {:exec, file(hash, :exec)}
-      true -> with({:error, why} <- GenServer.call(Mixtape.Kernel, {:load_gen, hash}, 30_000), do: raise(ArgumentError, "program #{hash}: #{why}"))
+      true -> nil
     end
+  end
+
+  @doc "Show that a program can start here: `{:ok, the state it starts with}`, or `{:error, why}`."
+  def first(hash) do
+    if exists?(hash) do
+      program = load(hash)
+      with {:error, why} <- within("its init", fn -> initial(program) end), do: {:error, "program #{hash}: #{why}"}
+    else
+      {:error, "no generation #{hash}"}
+    end
+  rescue
+    e in ArgumentError -> {:error, Exception.message(e)}
   end
 
   def hash(source), do: :crypto.hash(:sha256, source) |> Base.encode16(case: :lower) |> binary_part(0, 16)
@@ -55,29 +90,54 @@ defmodule Mixtape.Gen do
   def exists?(hash), do: File.exists?(file(hash, :ex)) or File.exists?(file(hash, :exec))
 
   @doc "The state a Cell starts with. An outside program keeps no state here."
-  def init({:exec, _}), do: nil
-  def init(mod), do: if(function_exported?(mod, :init, 0), do: mod.init(), else: %{})
+  def initial({:exec, _}), do: nil
+  def initial(mod), do: if(function_exported?(mod, :init, 0), do: mod.init(), else: %{})
 
-  # Called inside the Kernel, so two Cells never compile the same program at once.
-  @doc false
-  def compile(hash) do
+  # -------------------------------------------------------------------- the builder
+
+  @impl true
+  def init(nil), do: {:ok, nil}
+
+  # Built first, stored after: what is in `gen/` once was a program.
+  @impl true
+  def handle_call({:put, source}, _from, st) do
+    hash = hash(source)
+    kind = kind(source)
+    file = file(hash, kind)
+
+    with {:ok, _} <- if(kind == :exec, do: {:ok, nil}, else: make(hash, source)) do
+      unless File.read(file) == {:ok, source}, do: Disk.durable!(file, source)
+      if kind == :exec, do: :ok = Disk.chmod(file, 0o755)
+      {:reply, {:ok, hash}, st}
+    else
+      {:error, why} -> {:reply, {:error, why}, st}
+    end
+  rescue
+    e in File.Error -> {:reply, {:error, "the disk cannot be written: #{Exception.message(e)}"}, st}
+  end
+
+  def handle_call({:build, hash}, _from, st) do
+    case File.read(file(hash, :ex)) do
+      {:ok, source} -> {:reply, make(hash, source), st}
+      {:error, _} -> {:reply, {:error, "it is not in gen/"}, st}
+    end
+  end
+
+  defp make(hash, source) do
     mod = module(hash)
 
-    cond do
-      File.exists?(file(hash, :exec)) ->
-        {:exec, file(hash, :exec)}
-
-      :erlang.function_exported(mod, :step, 3) ->
-        mod
-
-      true ->
-        with {:ok, quoted} <- read(File.read!(file(hash, :ex))),
-             {:ok, _} <- build(mod, quoted, "gen/#{hash}.ex") do
-          unless :erlang.function_exported(mod, :step, 3), do: raise(ArgumentError, "generation #{hash} defines no step/3")
-          mod
+    # Two may have asked while the first was being built.
+    if :erlang.function_exported(mod, :step, 3) do
+      {:ok, mod}
+    else
+      with {:ok, quoted} <- read(source), {:ok, _} <- build(mod, quoted, "gen/#{hash}.ex") do
+        if :erlang.function_exported(mod, :step, 3) do
+          {:ok, mod}
         else
-          {:error, why} -> raise ArgumentError, why
+          unload(mod)
+          {:error, "it defines no step/3"}
         end
+      end
     end
   end
 
@@ -89,47 +149,54 @@ defmodule Mixtape.Gen do
     end
   end
 
-  # What a program can be is not listed: a program that reads the clock or chance is
-  # caught by running its steps twice (Cell), one that loops or grows is stopped by
-  # its own limits, and only the system's user can store one (the door). Compiling
-  # runs code too, so it is bounded the same way, in a process of its own.
-  @doc "Build `quoted` as `module`, within 10 s and 256 MB. `{:ok, binary}` or `{:error, why}`."
+  @doc "Build `quoted` as `module`. `{:ok, binary}` or `{:error, why}`."
   def build(module, quoted, file) do
+    made =
+      within("compiling it", fn ->
+        {[{^module, binary} | _], _} = Code.with_diagnostics(fn -> Code.compile_quoted({:defmodule, [], [module, [do: quoted]]}, file) end)
+        binary
+      end)
+
+    with {:error, _} <- made do
+      unload(module)
+      made
+    end
+  end
+
+  # Run a program's own code in a process of its own, and only for so long and so large.
+  defp within(what, fun) do
     me = self()
 
     {pid, ref} =
       spawn_monitor(fn ->
-        Process.flag(:max_heap_size, %{size: div(256 * 1024 * 1024, :erlang.system_info(:wordsize)), kill: true, error_logger: false})
+        Process.flag(:max_heap_size, %{size: div(@build_mb * 1_048_576, :erlang.system_info(:wordsize)), kill: true, error_logger: false})
 
         result =
           try do
-            {result, _} = Code.with_diagnostics(fn -> Code.compile_quoted({:defmodule, [], [module, [do: quoted]]}, file) end)
-            {:ok, result}
+            {:ok, fun.()}
           rescue
             e -> {:error, Exception.message(e)}
+          catch
+            kind, value -> {:error, Exception.format_banner(kind, value)}
           end
 
         send(me, {self(), result})
       end)
 
     receive do
-      {^pid, {:ok, [{^module, binary} | _]}} ->
+      {^pid, result} ->
         Process.demonitor(ref, [:flush])
-        {:ok, binary}
-
-      {^pid, {:error, why}} ->
-        Process.demonitor(ref, [:flush])
-        unload(module)
-        {:error, why}
+        result
 
       {:DOWN, ^ref, _, _, why} ->
-        unload(module)
-        {:error, "compiling it went past 256 MB (#{inspect(why)})"}
+        {:error, "#{what} was stopped, most likely for going past #{@build_mb} MB (#{inspect(why)})"}
     after
-      10_000 ->
+      @build_ms ->
         Process.exit(pid, :kill)
-        unload(module)
-        {:error, "compiling it took more than 10 seconds"}
+        receive(do: ({:DOWN, ^ref, _, _, _} -> :ok))
+        # Its answer may have come at the very end.
+        receive(do: ({^pid, _} -> :ok), after: (0 -> :ok))
+        {:error, "#{what} took more than #{div(@build_ms, 1000)} seconds"}
     end
   end
 

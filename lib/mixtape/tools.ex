@@ -246,7 +246,7 @@ defmodule Mixtape.Tools do
     at = max(Keyword.get(opts, :swap_at, max(n - 500, div(n, 2))), begins)
     handed = state_before(root, path, steps, lanes, at + 1)
     swap = replay(root, Enum.filter(steps, &(&1["n"] > at)), lanes, outs, handed, cand) |> Map.put(:at, at)
-    fresh = if Keyword.get(opts, :fresh, true) and begins == 0, do: replay(root, steps, lanes, outs, Gen.init(cand), cand)
+    fresh = if Keyword.get(opts, :fresh, true) and begins == 0, do: replay(root, steps, lanes, outs, Gen.initial(cand), cand)
     takeover = takeover(root, path, steps, lanes, cand)
     used = Enum.uniq(swap.outputs ++ takeover.outputs ++ if(fresh, do: fresh.outputs, else: []))
     unwired = used -- output_names(root, path)
@@ -704,7 +704,7 @@ defmodule Mixtape.Tools do
           steps
           |> Enum.take_while(&(&1["n"] <= at))
           |> Enum.reject(& &1["err"])
-          |> Enum.reduce(Gen.init(mod), fn rec, st ->
+          |> Enum.reduce(Gen.initial(mod), fn rec, st ->
             case run(root, mod, st, input(lanes, rec), rec) do
               {{:failed, _}, _, _, _} -> st
               {_, next, _, _} -> next

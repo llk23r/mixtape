@@ -79,6 +79,12 @@ defmodule Mixtape.PowerTest do
     ops = ops.()
     first = Enum.find_index(ops, &(elem(&1, 0) == :promise)) + 1
     assert Enum.count(ops, &match?({:rename, _, _}, &1)) > 500
+
+    # What the system writes, a copy and a backup have: a file left out of `ours?` by
+    # mistake would be missing only on the day it is needed.
+    written = for op <- ops, elem(op, 0) != :promise, path <- Tuple.to_list(op), is_binary(path), String.starts_with?(path, root <> "/"), do: Path.relative_to(path, root)
+    assert length(written) > 500
+    assert written |> Enum.uniq() |> Enum.reject(&(Mixtape.Snapshot.ours?(&1) or &1 in ["cells", "gen", "kept"])) == []
     forgot = Enum.count(Tools.lines(root, "events.log"), &(&1["ev"] == "forgot"))
     assert forgot > 5
 

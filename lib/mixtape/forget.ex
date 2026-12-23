@@ -62,10 +62,6 @@ defmodule Mixtape.Forget do
   @doc "Drop the kept files nothing names, now."
   def unnamed, do: GenServer.call(__MODULE__, :unnamed, :infinity)
 
-  @doc "What is wrong with a `keep_mb`, or nil."
-  def problem(%{"keep_mb" => mb}) when not is_nil(mb) and not (is_number(mb) and mb > 0), do: "keep_mb is a number of megabytes above 0, or null to keep everything"
-  def problem(_), do: nil
-
   @doc "Remember a Cell's own limit where the Flusher can see it. `/` is the system's."
   def limit(cell, limits) do
     case limits do

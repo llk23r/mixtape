@@ -15,22 +15,19 @@ defmodule Mixtape.Log do
   A line is one JSON object. It never contains a raw newline.
   """
 
+  alias Mixtape.Slots
+
   @rec :mx_rec
   @logs :mx_logs
 
-  # counters of one log
-  @written 1
-  # 2 is the last line the Flusher has put in the file
-  @evicted 3
-  @consumed 4
-  @reader 5
-  # 6 is the last line that is safe: in the journal, or in its file before the cut
-  @committed 6
-  @followed 7
-  # 8 is the last line that was dropped (`Mixtape.Forget`)
-  @dropped 8
-  # 9 is the last line in a sealed file
-  @sealed 9
+  @written Slots.log(:written)
+  @evicted Slots.log(:evicted)
+  @consumed Slots.log(:consumed)
+  @reader Slots.log(:reader)
+  @committed Slots.log(:committed)
+  @followed Slots.log(:followed)
+  @dropped Slots.log(:dropped)
+  @sealed Slots.log(:sealed)
 
   defstruct [:id, :ref, :path]
 

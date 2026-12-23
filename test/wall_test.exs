@@ -245,9 +245,14 @@ defmodule Mixtape.WallTest do
       is_pid(pid.("/b/plain")) and is_pid(pid.("/b/free"))
     end)
 
-    assert heap.("/b/plain") * :erlang.system_info(:wordsize) == 1024 * 1_048_576,
-           "a Cell that says nothing holds at most 1 GB"
-
+    # Asked of OTP's own monitor, which finds it out its own way.
+    Mix.ensure_application!(:os_mon)
+    {:ok, started} = Application.ensure_all_started(:os_mon)
+    machine = :memsup.get_system_memory_data()[:system_total_memory]
+    for app <- Enum.reverse(started), do: Application.stop(app)
+    half = Mixtape.Limits.defaults()["heap_mb"]
+    assert_in_delta half, machine / 2 / 1_048_576, 2
+    assert div(heap.("/b/plain") * :erlang.system_info(:wordsize), 1_048_576) == half
     assert Mixtape.Kernel.config("/b/plain").limits["time_ms"] == 30_000
     assert heap.("/b/free") == 0, "null takes the bound away"
     assert Mixtape.Kernel.config("/b/free").limits["time_ms"] == nil
@@ -267,6 +272,10 @@ defmodule Mixtape.WallTest do
     :ok = Mixtape.spawn("/g/grow", g, %{"heap_mb" => 50})
     :ok = Mixtape.spawn("/g/other", g)
     for cell <- ~w(/g/grow /g/other), do: :ok = Mixtape.inlet(cell, "in")
+    {:ok, watcher} = Mixtape.gen(File.read!(Path.join(__DIR__, "../examples/ops/health.ex")))
+    :ok = Mixtape.spawn("/ops/health", watcher)
+    :ok = Mixtape.follow("events", "/ops/health", "events")
+    {:ok, alerts} = Mixtape.tap("/ops/health", "alert")
     {:ok, _} = Mixtape.send("/g/grow", "in", %{"grow" => true})
     for cell <- ~w(/g/grow /g/other), do: {:ok, _} = Mixtape.send(cell, "in", %{})
 
@@ -279,5 +288,132 @@ defmodule Mixtape.WallTest do
 
     assert died == List.duplicate({"/g/grow", true}, 3),
            "three tries, and nobody else: #{inspect(died)}"
+
+    over = fn ->
+      Mixtape.sync()
+      for %{"ev" => "over_memory"} = e <- lines(root, "events.log"), do: {e["cell"], e["limit"]}
+    end
+
+    wait_until("each to be named for what it was", 5_000, fn -> length(over.()) == 3 end)
+    assert Enum.uniq(over.()) == [{"/g/grow", 50}]
+
+    said = fn ->
+      Mixtape.sync()
+      for %{"body" => %{"what" => "over_memory"} = b} <- lines(root, alerts), do: b["next"]
+    end
+
+    wait_until("the watcher to say it", 5_000, fn -> said.() != [] end)
+    assert said.() == [~s(mx limits /g/grow '{"heap_mb": 100}')], "once, with what to do"
+
+    # Long strings are held outside a process's heap, and count.
+    {:ok, strings} =
+      Mixtape.gen(
+        step("{length(for(i <- 1..200, do: String.duplicate(\"x\", 1_048_576 + i))), []}")
+      )
+
+    :ok = Mixtape.spawn("/g/strings", strings, %{"heap_mb" => 50, "attempts" => 1})
+    :ok = Mixtape.inlet("/g/strings", "in")
+    {:ok, _} = Mixtape.send("/g/strings", "in", %{})
+    wait_until("the strings to be too much", 10_000, fn -> {"/g/strings", 50} in over.() end)
+  end
+
+  test "no program's code runs in the kernel: a bad one is refused, and the others are answered meanwhile" do
+    root = fresh_root("wall-kernel")
+    {:ok, _} = Mixtape.boot(root)
+    kernel = Process.whereis(Mixtape.Kernel)
+    {:ok, g} = Mixtape.gen(step("{s + 1, []}"))
+    :ok = Mixtape.spawn("/k/a", g)
+    :ok = Mixtape.inlet("/k/a", "in")
+
+    {:ok, raises} = Mixtape.gen("def init, do: raise(\"no\")\ndef step(s, _b, _), do: {s, []}")
+
+    {:ok, loops} =
+      Mixtape.gen(
+        "def init, do: spin(0)\ndefp spin(n), do: spin(n + 1)\ndef step(s, _b, _), do: {s, []}"
+      )
+
+    assert {:error, why} = Mixtape.spawn("/k/raises", raises)
+    assert why =~ "no"
+
+    # One stored under an Elixir that took it, which this one does not.
+    broken = String.duplicate("0", 16)
+    File.write!(Path.join([root, "gen", broken <> ".ex"]), "def step(s, [")
+    assert {:error, why} = Mixtape.ctl("/k/a", %{"op" => "exec", "gen" => broken})
+    assert why =~ "line 1"
+    assert {:error, _} = Mixtape.ctl("/k/a", %{"op" => "exec", "gen" => raises})
+    assert Mixtape.Kernel.config("/k/a").gen == g, "nothing was swapped"
+
+    # While one never ends compiling and another never ends starting, a line is taken and read.
+    endless = "@x (fn f -> f.(f) end).(fn f -> f.(f) end)\ndef step(s, _b, _), do: {s, []}"
+
+    slow = [
+      Task.async(fn -> Mixtape.gen(endless) end),
+      Task.async(fn -> Mixtape.spawn("/k/loops", loops) end)
+    ]
+
+    Process.sleep(200)
+    {:ok, _} = Mixtape.send("/k/a", "in", %{})
+    wait_until("the line to be read", 3_000, fn -> Mixtape.n("/k/a") == 1 end)
+    assert Enum.all?(slow, &(Task.yield(&1, 0) == nil)), "both were still at it"
+    for t <- slow, do: assert({:error, _} = Task.await(t, 60_000))
+    assert Process.whereis(Mixtape.Kernel) == kernel, "and the kernel never died"
+  end
+
+  test "a limit is one there is, with a value it can have; an outside program's time bound can be taken away" do
+    root = fresh_root("wall-limits")
+    {:ok, _} = Mixtape.boot(root)
+    {:ok, g} = Mixtape.gen(step("{s, []}"))
+
+    for {name, value} <- [
+          {"heap_mb", "lots"},
+          {"heap_mb", 0},
+          {"time_ms", -5},
+          {"heap_md", 5},
+          {"ckpt", nil},
+          {"stay", "yes"}
+        ] do
+      assert {:error, why} = Mixtape.spawn("/l/bad", g, %{name => value})
+      assert why =~ name
+    end
+
+    :ok = Mixtape.spawn("/l/good", g)
+
+    assert {:error, _} =
+             Mixtape.ctl("/l/good", %{"op" => "limits", "set" => %{"heap_mb" => "lots"}})
+
+    {:ok, outside} = Mixtape.gen("#!/bin/sh\necho '{\"ok\":1}'")
+    :ok = Mixtape.spawn("/l/world", outside, %{"time_ms" => nil})
+    :ok = Mixtape.inlet("/l/world", "in")
+    {:ok, reply} = Mixtape.tap("/l/world", "reply")
+    {:ok, _} = Mixtape.send("/l/world", "in", %{})
+    wait_until("its answer", 10_000, fn -> Mixtape.sync() == :ok and lines(root, reply) != [] end)
+    assert [%{"body" => %{"ok" => 1}}] = lines(root, reply)
+  end
+
+  test "a Cell cannot have a name that a Cell's directory uses" do
+    root = fresh_root("wall-names")
+    {:ok, _} = Mixtape.boot(root)
+    {:ok, g} = Mixtape.gen(step("{s, []}"))
+    {:ok, outside} = Mixtape.gen("#!/bin/sh\nsleep 2\necho '{}'")
+    :ok = Mixtape.spawn("/n/a", g)
+    :ok = Mixtape.spawn("/n/o", outside)
+    for cell <- ~w(/n/a /n/o), do: :ok = Mixtape.inlet(cell, "in")
+    {:ok, _} = Mixtape.tap("/n/a", "out")
+    :ok = Mixtape.ctl("/n/a", %{"op" => "exec", "gen" => g, "rebuild" => true})
+    {:ok, _} = Mixtape.tap("/n/o", "reply")
+    {:ok, _} = Mixtape.send("/n/o", "in", %{})
+
+    wait_until("the outside program to run", 5_000, fn ->
+      File.exists?(Path.join(root, "cells/n/o/running"))
+    end)
+
+    # Read from the directories, not from a list: a file added later is found here.
+    used = Enum.flat_map(~w(a o), &File.ls!(Path.join([root, "cells/n", &1]))) |> Enum.uniq()
+
+    assert Enum.all?(~w(in out files gen limits wires rebuilds running), &(&1 in used)),
+           inspect(used)
+
+    for name <- used, do: assert({:error, _} = Mixtape.spawn("/n/a/#{name}", g), "taken: #{name}")
+    :ok = Mixtape.spawn("/n/a/below", g)
   end
 end

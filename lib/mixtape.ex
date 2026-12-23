@@ -6,7 +6,7 @@ defmodule Mixtape do
   might want to read is a file under the root.
   """
 
-  alias Mixtape.{Flusher, Log}
+  alias Mixtape.{Flusher, Gen, Log}
   alias Mixtape.Kernel, as: K
 
   @doc "Start the system on a root directory. Every Cell found there starts again."
@@ -23,6 +23,7 @@ defmodule Mixtape do
       # First, before anything of the root is read.
       %{id: Mixtape.Lock, start: {Mixtape.Lock, :start_link, [root]}},
       %{id: Mixtape.Forget, start: {Mixtape.Forget, :start_link, [opts]}},
+      %{id: Gen, start: {Gen, :start_link, [opts]}},
       %{id: K, start: {K, :start_link, [[root: root]]}},
       %{id: Flusher, start: {Flusher, :start_link, [opts]}},
       %{id: Mixtape.Copy, start: {Mixtape.Copy, :start_link, [opts]}},
@@ -93,10 +94,13 @@ defmodule Mixtape do
   end
 
   @doc "Store a program. Returns `{:ok, hash}`."
-  def gen(source), do: Mixtape.Gen.put(source)
+  def gen(source), do: Gen.put(source)
 
   @doc "Create a Cell at `path` running program `hash`."
-  def spawn(path, hash, limits \\ %{}), do: call({:spawn, path, hash, limits})
+  def spawn(path, hash, limits \\ %{}) do
+    # The program is built and gives its first state here, not in the kernel.
+    with {:ok, state} <- Gen.first(hash), do: call({:spawn, path, hash, state, limits})
+  end
 
   @doc """
   Bind `from`'s output `out` to `to`'s input `inn`. `cap` is how many unread lines the
@@ -150,6 +154,13 @@ defmodule Mixtape do
   def send(to, inn, body, trace \\ nil), do: call({:send, to, inn, body, trace})
 
   @doc ~S|Control a Cell: `%{"op" => "exec", "gen" => hash}`, `%{"op" => "kill"}`, `%{"op" => "limits", "set" => %{...}}`.|
+  def ctl(path, %{"op" => "exec"} = cmd) do
+    hash = Gen.resolve(cmd["gen"])
+
+    # A program that cannot start is refused before anything is swapped.
+    with {:ok, _} <- if(hash, do: Gen.first(hash), else: {:error, "no generation #{cmd["gen"]}"}), do: call({:ctl, path, cmd})
+  end
+
   def ctl(path, cmd), do: call({:ctl, path, cmd})
 
   @doc "The live state of a Cell, between two steps: `%{n: steps done, state: ..., gen: hash}`."
@@ -183,7 +194,7 @@ defmodule Mixtape do
   def sync, do: Flusher.sync()
 
   @doc "Steps a Cell has finished."
-  def n(path), do: :atomics.get(K.slots(path), 7)
+  def n(path), do: :atomics.get(K.slots(path), Mixtape.Slots.cell(:n))
 
   @doc "Unread lines on a Cell's input."
   def backlog(path, inn) do

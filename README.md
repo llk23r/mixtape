@@ -33,13 +33,13 @@ Any log can be an input of a Cell: `mx follow <log> <cell> <input>`. The followe
 
 An alert is said once and never taken back: whether a problem is over shows in `mx top` (FAILED back to 0) and `mx audit`.
 
-It raises a Cell that keeps dying before it can do anything (`broken`: it rests and is tried again, less and less often, at least once a minute), fails (`failing`), runs past its time limit (`over_time`), dies three times in a minute (`dying`), gets three times slower per step under the same program (`slower`), or gives two results for the same input (`unrepeatable`). Each problem is said once. Its rules are a program like any other (`examples/ops/health.ex`): change them with `mx try` and `mx exec`. To have alerts delivered somewhere, wire its `alert` output to an outside program instead of a tap.
+It raises a Cell that keeps dying before it can do anything (`broken`: it rests and is tried again, less and less often, at least once a minute), fails (`failing`), runs past its time limit (`over_time`), needs more memory than it may hold (`over_memory`), dies three times in a minute (`dying`), gets three times slower per step under the same program (`slower`), or gives two results for the same input (`unrepeatable`). Each problem is said once. Its rules are a program like any other (`examples/ops/health.ex`): change them with `mx try` and `mx exec`. To have alerts delivered somewhere, wire its `alert` output to an outside program instead of a tap.
 
 The logs you can follow: `events` (every Cell's events), `<cell>:steps`, `<cell>:events`, `<cell>:ctl`, `<cell>:out/<name>`, `<cell>:in/<name>`.
 
 ## Repairing itself
 
-The same script adds `/ops/repair`. When a Cell that was just given a new program (within ten minutes) fails, stops, runs past its time limit or turns out not to be repeatable, it swaps the old program back, once. When the old program is back, it retries every step that failed since the swap, so no line is lost to the bad program.
+The same script adds `/ops/repair`. When a Cell that was just given a new program (within ten minutes) fails, stops, runs past its time or memory limit or turns out not to be repeatable, it swaps the old program back, once. When the old program is back, it retries every step that failed since the swap, so no line is lost to the bad program.
 
 It acts through `/ops/ctl`, an outside program that passes commands to the door, the one program spawned with `"door": true`. Only a Cell wired to it can control anything: wiring is the capability. Every command it sends is in `cells/ops/ctl/out/reply.log` and in the repaired Cell's `ctl.log`, with who asked and why:
 
@@ -59,7 +59,7 @@ Because every decision is a step, a walk that went wrong can be read back: `MX_R
 
 ```
 mx up                                start the system on $MX_ROOT (mx down stops it; mx up brings every Cell back where it was)
-mx spawn /shop/totals totals.ex      a Cell running that program
+mx spawn /shop/totals totals.ex      a Cell running that program (not named in, out, files or another file of a Cell's directory)
 mx inlet /shop/totals orders         an input the outside world writes
 mx tap /shop/totals out              an output written to a plain log
 mx wire /shop/a out /shop/b in       one Cell's output into another Cell's input
@@ -102,7 +102,7 @@ end
 - `ctx` holds `wire` (the input the line came on), `n` (the step number), `now` (a clock in ms, recorded so a re-run sees the same time), `id`, `trace`, and `read`, which reads a kept file by its name (see Files below).
 - The state is the Cell's private memory and can be any Elixir value.
 - **A program must give the same result for the same state and input.** Use `ctx.now` for the time; no clock, no random numbers, no environment, and no files but kept ones. Replay, `mx why`, `mx try` and recovery all rest on it, so Mixtape checks three ways: a program may call only what computes, and anything else is refused when it is stored (see below); the first 100 steps of each program run twice, then one in 100, and a difference is an event (`nondeterministic`); recovery compares every line it rewrites (`diverged`). The watcher raises both. `mx try` refuses a candidate that differs from itself.
-- **A program that computes is checked by what it does.** Its early steps run twice, and after a crash its steps run again against what they wrote: a program that reads the clock or chance instead of `ctx.now` is caught and named (`nondeterministic`, `diverged`), and `mx try` refuses it before it goes near a Cell. Each step runs under a time and memory bound (30 s, 1 GB unless its limits say otherwise), and compiling it under 10 s and 256 MB, so a program that loops or grows stops alone. It is not a wall against someone hostile: storing a program takes the door, which only the system's user can use, and a program from someone you do not trust belongs in an outside program, behind the operating system's wall.
+- **A program that computes is checked by what it does.** Its early steps run twice, and after a crash its steps run again against what they wrote: a program that reads the clock or chance instead of `ctx.now` is caught and named (`nondeterministic`, `diverged`), and `mx try` refuses it before it goes near a Cell. Each step runs under a time and memory bound (30 s, half of the machine's memory, unless its limits say otherwise; the event `over_time` or `over_memory` says which it passed), and compiling it and its `init` under 10 s and 256 MB, away from the kernel, so a program that loops or grows stops alone. It is not a wall against someone hostile: storing a program takes the door, which only the system's user can use, and a program from someone you do not trust belongs in an outside program, behind the operating system's wall.
 - **A program stored by an older Mixtape that the list refuses** does not stop the system: its Cell dies saying why, rests (`broken`) and is tried again, and comes back at once with `mx exec <cell> <new program>`.
 - **A step that raises changes nothing**: no new state, no outputs. It is recorded as failed and the Cell moves on. Its line is still in the input log: `mx retry <cell> failed` takes every such line again as a new step, whoever sent it, and a line goes through at most once.
 - **An output must exist before a program writes to it.** A step that writes to an output the Cell does not have fails. Add outputs with `mx tap` or `mx wire`.
@@ -232,7 +232,8 @@ Everything is a file, so `ls`, `cat`, `tail -f`, `grep` and `jq` work. A Cell is
 ```
 cells/shop/totals/
   gen          the hash of its current program; the program itself is gen/<hash>.ex (or .cmd) under the root
-  limits       time_ms: a step past this is killed (30 s); heap_mb (1024); null for none; attempts: kills before a line is set aside (3);
+  limits       time_ms: a step past this is killed (30 s); heap_mb: a Cell holding more is killed (half of the machine's memory);
+               attempts: kills before a line is set aside (3); null for any of these is no bound;
                ckpt: steps between checkpoints (64); keep_mb: history to keep (all); check_first, check_every: the steps run twice (100, 100);
                for an outside program, stay: keep it running; env: its settings; door: it may read the system and use its door
   wires        its inputs and outputs, and the log behind each

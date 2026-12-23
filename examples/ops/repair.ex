@@ -1,7 +1,7 @@
 # Self-repair: an ordinary Cell that undoes a program swap that goes wrong.
 #
 # It follows the system's events (mx follow events /ops/repair events). When a Cell
-# that was just given a new program fails, stops, runs past its time limit or turns
+# that was just given a new program fails, stops, runs past its time or memory limit or turns
 # out not to be repeatable, it sends a command on its "cmd" output: swap the old
 # program back. Once the old program is back, it sends a second: retry every step
 # that failed since the swap, so no line is lost to the bad program. Wire "cmd" to
@@ -12,7 +12,7 @@
 # "Just given" means within ten minutes of the swap.
 
 @soon 10 * 60_000
-@bad ~w(step_failed broken over_time nondeterministic diverged)
+@bad ~w(step_failed broken over_time over_memory nondeterministic diverged)
 
 def init, do: %{"swaps" => %{}, "mine" => %{}}
 

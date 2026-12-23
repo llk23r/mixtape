@@ -196,17 +196,22 @@ defmodule Mixtape.KeptTest do
     root = fresh_root("kept-wait")
     up(root, kept_ms: 3_600_000)
 
-    slow = ~S'''
+    # Its step ends when this test says so, however busy the machine is.
+    gate = Path.join(System.tmp_dir!(), "mixtape-gate-#{System.unique_integer([:positive])}")
+
+    slow = """
     def init, do: 0
 
     def step(n, body, ctx) do
-      if n == 0, do: Enum.reduce(1..40_000_000, 0, fn x, a -> rem(a + x, 7) end)
+      wait()
       {n + byte_size(ctx.read.(body["kept"]["shot"])), []}
     end
-    '''
+
+    defp wait, do: unless(File.exists?(#{inspect(gate)}), do: (Process.sleep(5); wait()))
+    """
 
     :ok = Mixtape.spawn("/k/camera", gen!(@camera), %{"stay" => true})
-    :ok = Mixtape.spawn("/k/slow", gen!(slow), %{"check_first" => 0, "check_every" => 0})
+    :ok = Mixtape.spawn("/k/slow", gen!(slow), %{"check_first" => 0, "check_every" => 0, "time_ms" => nil})
     :ok = Mixtape.inlet("/k/camera", "ask")
     :ok = Mixtape.wire("/k/camera", "reply", "/k/slow", "shots", 1)
     for i <- 1..2, do: send!("/k/camera", "ask", %{"i" => i})
@@ -218,6 +223,8 @@ defmodule Mixtape.KeptTest do
     :ok = Forget.unnamed()
     assert Mixtape.n("/k/slow") == 0
     assert MapSet.size(kept(root)) == 2
+    File.write!(gate, "")
+    on_exit(fn -> File.rm(gate) end)
     wait_until("both read", 10_000, fn -> Mixtape.n("/k/slow") == 2 end)
     Mixtape.sync()
     refute Enum.any?(lines(root, "cells/k/slow/steps.log"), & &1["err"])

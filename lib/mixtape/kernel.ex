@@ -6,13 +6,16 @@ defmodule Mixtape.Kernel do
   process and starts it again whenever it dies, kills a Cell that runs past its time
   limit, and is the one writer of each Cell's `events.log` and `ctl.log`.
 
+  It runs no program's code: a program is built by `Mixtape.Gen` and runs in its Cell,
+  so none can stop or hold up what every Cell depends on.
+
   It holds mechanism only. Deciding what to do about a failure is the job of
   ordinary Cells and tools that read the logs.
 
   A Cell's directory:
 
       gen          the hash of its current program
-      limits       time_ms, heap_mb, attempts, ckpt, keep_mb, chaos, stay, env
+      limits       what its parent set for it (`Mixtape.Limits`)
       wires        its named inputs and outputs, and the log each one is bound to
       state.N      checkpoint after step N
       steps.log    one line per step: input, program, cost, outputs
@@ -25,16 +28,15 @@ defmodule Mixtape.Kernel do
   """
   use GenServer
 
-  alias Mixtape.{Cell, Disk, Flusher, Forget, Gen, Log, Wires}
+  alias Mixtape.{Cell, Disk, Flusher, Forget, Gen, Limits, Log, Slots, Wires}
 
-  @slots 9
-  @started 1
-  @armed 2
-  @awake 3
-  @attempts 6
-  @n 7
-  @well 8
-  @os_pid 9
+  @started Slots.cell(:started)
+  @armed Slots.cell(:armed)
+  @awake Slots.cell(:awake)
+  @attempts Slots.cell(:attempts)
+  @n Slots.cell(:n)
+  @well Slots.cell(:well)
+  @os_pid Slots.cell(:os_pid)
 
   # A Cell that dies this many times in a row, without once finishing a step or
   # running out of work in between, rests, and is tried again after 1 s, then 2, 4...
@@ -42,6 +44,11 @@ defmodule Mixtape.Kernel do
   # away) heals by itself; a program that always dies costs one start a minute.
   @storm 50
   @rest_max 60_000
+
+  # What a Cell's directory holds of its own. A Cell below it cannot have one of these
+  # names: its files and that Cell's would be in one place.
+  @own_dirs ~w(in out files)
+  @own @own_dirs ++ ~w(gen limits wires rebuilds removing running stderr)
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -53,18 +60,12 @@ defmodule Mixtape.Kernel do
   def now, do: System.monotonic_time(:millisecond) - :persistent_term.get(:mx_t0) + 1
   def event(path, map), do: GenServer.cast(__MODULE__, {:event, path, map})
 
-  # What a Cell gets when it says nothing: one step runs at most 30 s and holds at
-  # most 1 GB, so one program that loops or grows stops alone, not the system (whose
-  # Cells share one VM), and the line it was on is set aside after `attempts`.
-  # null in a Cell's limits takes a bound away.
-  @bounds %{"time_ms" => 30_000, "heap_mb" => 1024}
-
   def config(path) do
     dir = dir(path)
 
     %{
       gen: dir |> Path.join("gen") |> File.read!() |> String.trim(),
-      limits: Map.merge(@bounds, read_json(Path.join(dir, "limits"))),
+      limits: Map.merge(Limits.defaults(), read_json(Path.join(dir, "limits"))),
       wires: read_json(Path.join(dir, "wires"))
     }
   end
@@ -129,6 +130,8 @@ defmodule Mixtape.Kernel do
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
+    # It stays when the system stops, and then finds nobody to tell.
+    :logger.add_handler(:mixtape_memory, __MODULE__, %{level: :error})
     root = Keyword.fetch!(opts, :root)
     :persistent_term.put(:mx_root, root)
     Disk.tables()
@@ -186,7 +189,7 @@ defmodule Mixtape.Kernel do
 
     clean = Path.join(root, "clean")
     existing = find_cells(Path.join(root, "cells"), "")
-    st = %{pids: %{}, stuck: %{}, inlets: %{}, halting: false, removed: MapSet.new()}
+    st = %{pids: %{}, last: %{}, stuck: %{}, inlets: %{}, halting: false, removed: MapSet.new()}
     # The system's events: every boot, every Cell's events. It exists from the first boot,
     # so a watcher can follow it before anything has happened.
     {_, st} = open_log("events.log", st)
@@ -210,7 +213,7 @@ defmodule Mixtape.Kernel do
     case File.ls(dir) do
       {:ok, names} ->
         here = if mark in names and (mark == "removing" or "removing" not in names) and path != "", do: [path], else: []
-        subs = for name <- names, name not in ["in", "out", "files"], File.dir?(Path.join(dir, name)), do: find_cells(Path.join(dir, name), path <> "/" <> name, mark)
+        subs = for name <- names, name not in @own_dirs, File.dir?(Path.join(dir, name)), do: find_cells(Path.join(dir, name), path <> "/" <> name, mark)
         here ++ List.flatten(subs)
 
       _ ->
@@ -268,7 +271,7 @@ defmodule Mixtape.Kernel do
   defp reload_if_there(path), do: if(:ets.whereis(:mx_cells) != :undefined and exists?(path), do: reload(path))
 
   defp register(path) do
-    :ets.insert(:mx_cells, {path, nil, :atomics.new(@slots, signed: true), :running})
+    :ets.insert(:mx_cells, {path, nil, Slots.new_cell(), :running})
     Forget.limit(path, config(path).limits)
     path
   end
@@ -318,10 +321,10 @@ defmodule Mixtape.Kernel do
         File.mkdir_p!(Path.dirname(file))
         unless File.exists?(file), do: :ok = Disk.touch(file)
         lines = Log.count(file)
-        ref = :atomics.new(9, signed: true)
-        for slot <- [1, 2, 3, 6], do: :atomics.put(ref, slot, lines)
-        :atomics.put(ref, 8, Mixtape.Segments.first(file) - 1)
-        :atomics.put(ref, 9, Mixtape.Segments.base(file))
+        ref = Slots.new_log()
+        for slot <- [:written, :flushed, :evicted, :committed], do: :atomics.put(ref, Slots.log(slot), lines)
+        :atomics.put(ref, Slots.log(:dropped), Mixtape.Segments.first(file) - 1)
+        :atomics.put(ref, Slots.log(:sealed), Mixtape.Segments.base(file))
         id = :erlang.unique_integer([:positive])
         :ets.insert(:mx_logs, {path, id, ref})
         {%Log{id: id, ref: ref, path: path}, st}
@@ -357,34 +360,15 @@ defmodule Mixtape.Kernel do
     {:reply, log, st}
   end
 
-  def handle_call({:gen, source}, _from, st) do
-    hash = Gen.hash(source)
-    kind = Gen.kind(source)
-    file = Gen.file(hash, kind)
-    unless File.read(file) == {:ok, source}, do: Disk.durable!(file, source)
-    if kind == :exec, do: :ok = Disk.chmod(file, 0o755)
-
-    try do
-      Gen.compile(hash)
-      {:reply, {:ok, hash}, st}
-    rescue
-      e ->
-        Disk.rm(file)
-        {:reply, {:error, Exception.message(e)}, st}
-    end
-  end
-
-  # A stored program that no longer loads (under a newer Elixir, say) stops its Cell, not the system.
-  def handle_call({:load_gen, hash}, _from, st) do
-    {:reply, Gen.compile(hash), st}
-  rescue
-    e -> {:reply, {:error, Exception.message(e)}, st}
-  end
-
-  def handle_call({:spawn, path, hash, limits}, _from, st) do
+  # The program was built, and gave the state it starts with, before this was asked
+  # (`Mixtape.spawn/3`): the kernel runs no program's code.
+  def handle_call({:spawn, path, hash, state, limits}, _from, st) do
     cond do
       not Regex.match?(~r{^(/[a-z0-9_-]+)+$}, path) ->
         {:reply, {:error, "a Cell path looks like /shop/worker"}, st}
+
+      own = Enum.find(segments(path), &(&1 in @own)) ->
+        {:reply, {:error, "#{path}: #{own} is a name every Cell's directory uses for itself"}, st}
 
       exists?(path) ->
         {:reply, {:error, "#{path} exists"}, st}
@@ -392,7 +376,7 @@ defmodule Mixtape.Kernel do
       not Gen.exists?(hash) ->
         {:reply, {:error, "no generation #{hash}"}, st}
 
-      problem = Mixtape.Exec.problem(limits) || Forget.problem(limits) ->
+      problem = Limits.problem(limits) ->
         {:reply, {:error, problem}, st}
 
       # The journal may still hold lines of the Cell that had this name: end it first.
@@ -404,7 +388,7 @@ defmodule Mixtape.Kernel do
         Disk.mkdir(Path.join(dir, "in"))
         write_json(Path.join(dir, "limits"), limits)
         write_json(Path.join(dir, "wires"), %{"in" => %{}, "out" => %{}})
-        :ok = write_checkpoint(dir, %{n: 0, state: Gen.init(Gen.compile(hash)), pos: %{}, cur: %{}}, :durable)
+        :ok = write_checkpoint(dir, %{n: 0, state: state, pos: %{}, cur: %{}}, :durable)
         # Last: a directory with a `gen` is a Cell, and a Cell has all of the above.
         Disk.durable!(Path.join(dir, "gen"), hash <> "\n")
         st = cell_ctl(path, %{"op" => "spawn", "gen" => hash, "limits" => limits}, st)
@@ -621,7 +605,7 @@ defmodule Mixtape.Kernel do
 
   # The system's own limits: `keep_mb`, for its events and for every Cell without one.
   def handle_call({:ctl, "/", %{"op" => "limits", "set" => set}}, _from, st) do
-    if problem = Forget.problem(set) || if(Map.keys(set) -- ["keep_mb"] != [], do: "the system has one limit of its own: keep_mb") do
+    if problem = Limits.problem(set) || if(Map.keys(set) -- ["keep_mb"] != [], do: "the system has one limit of its own: keep_mb") do
       {:reply, {:error, problem}, st}
     else
       st = note(st, %{"ev" => "limits", "set" => set})
@@ -640,9 +624,7 @@ defmodule Mixtape.Kernel do
         "exec" ->
           gen = Gen.resolve(cmd["gen"])
 
-          if gen && Gen.exists?(gen) do
-            Gen.compile(gen)
-
+          if gen && Gen.ready(gen) do
             # With rebuild, the new program will build its own state from the history.
             # The ask is written down first, so a Cell that dies before doing it does it
             # when it starts again.
@@ -665,7 +647,7 @@ defmodule Mixtape.Kernel do
           end
 
         "limits" ->
-          if problem = Mixtape.Exec.problem(cmd["set"]) || Forget.problem(cmd["set"]) do
+          if problem = Limits.problem(cmd["set"]) do
             {:reply, {:error, problem}, st}
           else
             file = Path.join(dir(path), "limits")
@@ -781,7 +763,7 @@ defmodule Mixtape.Kernel do
       :ok = Flusher.forget(path)
       purge(path)
       Forget.removed(path)
-      {:reply, :ok, %{st | inlets: Map.reject(st.inlets, fn {{to, _}, _} -> to == path end), stuck: Map.delete(st.stuck, path), removed: MapSet.put(st.removed, path)}}
+      {:reply, :ok, %{st | inlets: Map.reject(st.inlets, fn {{to, _}, _} -> to == path end), stuck: Map.delete(st.stuck, path), last: Map.delete(st.last, path), removed: MapSet.put(st.removed, path)}}
     else
       why = if marked == :owed, do: "#{path} is still sending to #{hd(owed)}, which has to read first: try again in a moment", else: "the disk cannot be written: #{inspect(marked)}"
       {:reply, {:error, why}, start_cell(path, st)}
@@ -810,7 +792,7 @@ defmodule Mixtape.Kernel do
         {:noreply, st}
 
       {path, pids} ->
-        st = %{st | pids: pids}
+        st = %{st | pids: pids, last: Map.put(st.last, path, pid)}
         slots = slots(path)
         n = :atomics.get(slots, @n)
         in_step = :atomics.exchange(slots, @started, 0) != 0
@@ -882,7 +864,25 @@ defmodule Mixtape.Kernel do
     end
   end
 
+  # The VM ended a process for what it held. It may be said before or after its death is.
+  def handle_info({:over_memory, pid}, st) do
+    case st.pids[pid] || Enum.find_value(st.last, fn {path, p} -> if p == pid, do: path end) do
+      nil -> {:noreply, st}
+      path -> {:noreply, cell_event(path, %{"ev" => "over_memory", "limit" => config(path).limits["heap_mb"]}, st)}
+    end
+  end
+
   def handle_info(_other, st), do: {:noreply, st}
+
+  @doc false
+  # A process past its `max_heap_size` dies as "killed", like one anybody killed. The VM
+  # says which it was only in its log, so it is read there.
+  def log(%{msg: {format, [pid | _]}, meta: %{error_logger: %{emulator: true}}}, _config) when is_pid(pid) and is_list(format) do
+    with true <- :string.find(format, ~c"maximum heap size reached") != :nomatch, kernel when is_pid(kernel) <- Process.whereis(__MODULE__), do: send(kernel, {:over_memory, pid})
+    :ok
+  end
+
+  def log(_event, _config), do: :ok
 
   defp why(:killed), do: "killed"
   defp why(reason), do: inspect(reason, limit: 12, printable_limit: 200)

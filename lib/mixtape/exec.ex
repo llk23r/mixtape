@@ -49,11 +49,11 @@ defmodule Mixtape.Exec do
   exactly one reply, carrying the request.
   """
 
-  alias Mixtape.Kept
+  alias Mixtape.{Kept, Slots}
 
   # The slot where the Cell says which OS process it is waiting for, so the kernel
   # can end that process if the Cell dies first.
-  @os_pid 9
+  @os_pid Slots.cell(:os_pid)
 
   # The program's own shell writes down its pid, then becomes the program, behind its wall.
   @once ~S(echo $$ >"$2"; e=$1; shift 2; exec "$@" 2>"$e")
@@ -89,7 +89,7 @@ defmodule Mixtape.Exec do
     files = Path.join(dir, "files")
     File.mkdir_p!(files)
     err = Path.join(dir, "stderr")
-    budget = Map.get(limits, "time_ms", 30_000)
+    budget = limits["time_ms"]
 
     env = env(limits, MX_ID: ctx.id, MX_TRACE: ctx.trace, MX_CELL: path, MX_N: ctx.n, MX_FILES: files, MX_ROOT: root())
 
@@ -105,7 +105,7 @@ defmodule Mixtape.Exec do
       end
 
     :atomics.put(slots, @os_pid, os_pid)
-    outcome = collect(port, [], System.monotonic_time(:millisecond) + budget)
+    outcome = collect(port, [], deadline(budget))
 
     reply =
       case outcome do
@@ -133,14 +133,14 @@ defmodule Mixtape.Exec do
   # kernel also holds its pid (the same slot as for a one-request program) and ends it
   # if the Cell dies.
   defp ask(file, body, ctx, %{dir: dir, slots: slots, limits: limits, path: path}) do
-    budget = Map.get(limits, "time_ms", 30_000)
+    budget = limits["time_ms"]
     {port, os_pid} = living(file, dir, slots, path, limits)
     # Anything it said when nobody had asked is not an answer to this request.
     drain(port)
     Port.command(port, [JSON.encode!(%{"id" => ctx.id, "n" => ctx.n, "trace" => ctx.trace, "body" => body}), ?\n])
 
     reply =
-      case line(port, [], System.monotonic_time(:millisecond) + budget) do
+      case line(port, [], deadline(budget)) do
         {:line, text} ->
           text |> parse() |> Kept.take(root(), Path.join(dir, "files"))
 
@@ -259,11 +259,6 @@ defmodule Mixtape.Exec do
     end)
   end
 
-  @doc "What is wrong with the limits a parent wants an outside program to have, or nil."
-  def problem(limits) do
-    env_problem(limits["env"]) || if(Map.has_key?(limits, "door") and not is_boolean(limits["door"]), do: "door is true or false")
-  end
-
   # What its parent gave it (the limit `env`), then what the kernel tells every program.
   defp env(limits, own) do
     for {k, v} <- Enum.to_list(limits["env"] || %{}) ++ own, do: {to_charlist(to_string(k)), to_charlist(to_string(v))}
@@ -271,21 +266,12 @@ defmodule Mixtape.Exec do
 
   defp root, do: :persistent_term.get(:mx_root)
 
-  @doc "What is wrong with an `env` a parent wants to give, or nil."
-  def env_problem(nil), do: nil
+  # With no bound it waits for as long as it takes.
+  defp deadline(nil), do: :infinity
+  defp deadline(ms), do: System.monotonic_time(:millisecond) + ms
 
-  def env_problem(%{} = env) do
-    Enum.find_value(env, fn {k, v} ->
-      cond do
-        not Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*\z/, k) -> "env: #{inspect(k)} is not a variable name"
-        String.starts_with?(k, "MX_") -> "env: #{k} is the kernel's to set (names starting with MX_ are)"
-        not is_binary(v) or String.contains?(v, <<0>>) -> "env: the value of #{k} must be a string"
-        true -> nil
-      end
-    end)
-  end
-
-  def env_problem(_), do: "env is an object of names and strings"
+  defp left(:infinity), do: :infinity
+  defp left(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
   defp forget(slots) do
     Process.delete(:mx_stay)
@@ -312,7 +298,7 @@ defmodule Mixtape.Exec do
       {^port, {:exit_status, code}} ->
         {:exit, code, acc |> Enum.reverse() |> IO.iodata_to_binary()}
     after
-      max(deadline - System.monotonic_time(:millisecond), 0) -> :timeout
+      left(deadline) -> :timeout
     end
   end
 
@@ -321,7 +307,7 @@ defmodule Mixtape.Exec do
       {^port, {:data, data}} -> collect(port, [data | acc], deadline)
       {^port, {:exit_status, code}} -> {:exit, code, acc |> Enum.reverse() |> IO.iodata_to_binary()}
     after
-      max(deadline - System.monotonic_time(:millisecond), 0) -> :timeout
+      left(deadline) -> :timeout
     end
   end
 

@@ -27,14 +27,15 @@ defmodule Mixtape.Flusher do
   """
   use GenServer
 
-  alias Mixtape.{Copy, Disk, Log, Segments}
+  alias Mixtape.{Copy, Disk, Log, Segments, Slots}
 
-  @flushed 2
-  @evicted 3
-  @consumed 4
-  @reader 5
-  @committed 6
-  @sealed 9
+  @written Slots.log(:written)
+  @flushed Slots.log(:flushed)
+  @evicted Slots.log(:evicted)
+  @consumed Slots.log(:consumed)
+  @reader Slots.log(:reader)
+  @committed Slots.log(:committed)
+  @sealed Slots.log(:sealed)
 
   @journal_max 32 * 1_048_576
   @magic "MXJ1"
@@ -144,7 +145,7 @@ defmodule Mixtape.Flusher do
   def handle_call({:forget, cell}, _from, st) do
     for {path, id, ref} <- :ets.tab2list(:mx_logs), Mixtape.Forget.owner(path) == cell do
       :ets.delete(:mx_logs, path)
-      for s <- (:atomics.get(ref, @evicted) + 1)..:atomics.get(ref, 1)//1, do: :ets.delete(:mx_rec, {id, s})
+      for s <- (:atomics.get(ref, @evicted) + 1)..:atomics.get(ref, @written)//1, do: :ets.delete(:mx_rec, {id, s})
     end
 
     keep = &(Mixtape.Forget.owner(&1) != cell)
@@ -187,7 +188,7 @@ defmodule Mixtape.Flusher do
 
   defp journal(st, logs, g) do
     new =
-      for {path, id, ref} <- logs, from = :atomics.get(ref, @committed) + 1, lines = take(id, from, :atomics.get(ref, 1), g, []), lines != [] do
+      for {path, id, ref} <- logs, from = :atomics.get(ref, @committed) + 1, lines = take(id, from, :atomics.get(ref, @written), g, []), lines != [] do
         {path, from, lines, ref}
       end
 
