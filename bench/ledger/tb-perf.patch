@@ -1,0 +1,211 @@
+diff --git a/client/src/main.rs b/client/src/main.rs
+index 2d7a39b..bf51ea1 100644
+--- a/client/src/main.rs
++++ b/client/src/main.rs
+@@ -5,8 +5,12 @@ use tb_perf_common::config::{DatabaseType, PostgresExecutorMode, TestMode};
+ use tracing::info;
+ 
+ mod metrics;
++mod mixtape;
+ mod postgres;
+ mod tigerbeetle;
++#[path = "../../coordinator/src/tigerbeetle_setup.rs"]
++#[allow(dead_code)]
++mod tigerbeetle_setup;
+ mod workload;
+ 
+ use metrics::WorkloadMetrics;
+@@ -43,6 +47,14 @@ struct Args {
+     /// each instance divides by this count to get its own share)
+     #[arg(long, default_value = "1")]
+     num_client_nodes: u64,
++
++    /// TigerBeetle only: create and fund the accounts, and stop
++    #[arg(long)]
++    setup: bool,
++
++    /// TigerBeetle only: check that no money was made or lost, and stop
++    #[arg(long)]
++    verify: bool,
+ }
+ 
+ /// Splits a cluster-wide fixed_rate budget evenly across client instances.
+@@ -85,6 +97,17 @@ async fn main() -> Result<()> {
+     let test_mode = config.workload.test_mode()?;
+     info!("Test mode: {:?}", test_mode);
+ 
++    if args.setup || args.verify {
++        let addresses: Vec<String> = args.tb_addresses.split(',').map(String::from).collect();
++        let (n, each) = (config.workload.num_accounts, config.workload.initial_balance);
++        if args.setup {
++            tigerbeetle_setup::wait_for_ready(&addresses, 30).await?;
++            tigerbeetle_setup::init_accounts(&addresses, n, each).await?;
++        }
++        anyhow::ensure!(tigerbeetle_setup::verify_total_balance(&addresses, n, n * each).await?);
++        return Ok(());
++    }
++
+     // Client executes the workload
+     match config.database.kind {
+         DatabaseType::PostgreSQL => {
+@@ -93,6 +116,9 @@ async fn main() -> Result<()> {
+         DatabaseType::TigerBeetle => {
+             run_tigerbeetle_workload(&config, &args).await?;
+         }
++        DatabaseType::Mixtape => {
++            run_mixtape_workload(&config, &args).await?;
++        }
+     }
+ 
+     info!("Client instance {} finished", args.instance_id);
+@@ -271,6 +297,30 @@ async fn run_batched_postgresql_workload(
+     }
+ }
+ 
++async fn run_mixtape_workload(config: &Config, args: &Args) -> Result<()> {
++    let mx = config.mixtape.as_ref().context("Mixtape config missing (should have been validated)")?;
++    let test_mode = per_instance_test_mode(config.workload.test_mode()?, args.num_client_nodes);
++    let metrics = WorkloadMetrics::new(&args.otel_endpoint, "mixtape", test_mode.as_str(), args.instance_id)?;
++    let w = &config.workload;
++    let workload = mixtape::create_workload(
++        &mx.root,
++        mx.connections,
++        mx.batch,
++        w.num_accounts,
++        w.zipfian_exponent,
++        w.min_transfer_amount,
++        w.max_transfer_amount,
++        w.warmup_duration_secs,
++        w.test_duration_secs,
++        metrics,
++    )
++    .await?;
++    match test_mode {
++        TestMode::MaxThroughput { concurrency } => workload.run_max_throughput(concurrency).await,
++        TestMode::FixedRate { target_rate, max_concurrency } => workload.run_fixed_rate(target_rate, max_concurrency).await,
++    }
++}
++
+ async fn run_tigerbeetle_workload(config: &Config, args: &Args) -> Result<()> {
+     info!("Running TigerBeetle workload");
+ 
+diff --git a/client/src/workload.rs b/client/src/workload.rs
+index a20f021..3919a7c 100644
+--- a/client/src/workload.rs
++++ b/client/src/workload.rs
+@@ -151,6 +151,15 @@ impl PhaseController {
+             "Workload completed: {} total transfers, {} in measurement phase ({:.2} TPS), elapsed {:?}",
+             total_count, measurement_count, tps, elapsed
+         );
++        // One line a script can read, without a metrics server.
++        println!(
++            "RESULT tps={:.0} p50_ms={:.1} p99_ms={:.1} refused={} failed={}",
++            tps,
++            tally::percentile(0.50),
++            tally::percentile(0.99),
++            tally::REFUSED.load(Ordering::Relaxed),
++            tally::FAILED.load(Ordering::Relaxed)
++        );
+     }
+ }
+ 
+@@ -163,6 +172,32 @@ pub fn get_current_phase(phase_flag: &AtomicBool) -> TestPhase {
+     }
+ }
+ 
++/// Latencies of the measurement phase, in buckets 2% apart.
++pub mod tally {
++    use super::*;
++    pub static BUCKETS: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
++    pub static REFUSED: AtomicU64 = AtomicU64::new(0);
++    pub static FAILED: AtomicU64 = AtomicU64::new(0);
++
++    pub fn note(us: u64) {
++        let i = ((us.max(1) as f64).ln() / 1.02f64.ln()) as usize;
++        BUCKETS[i.min(1023)].fetch_add(1, Ordering::Relaxed);
++    }
++
++    /// In milliseconds.
++    pub fn percentile(p: f64) -> f64 {
++        let all: u64 = BUCKETS.iter().map(|b| b.load(Ordering::Relaxed)).sum();
++        let mut left = (all as f64 * p) as i64;
++        for (i, b) in BUCKETS.iter().enumerate() {
++            left -= b.load(Ordering::Relaxed) as i64;
++            if left < 0 {
++                return 1.02f64.powi(i as i32) / 1000.0;
++            }
++        }
++        0.0
++    }
++}
++
+ /// Record the result of a transfer operation to metrics
+ ///
+ /// This helper centralizes the logic for recording transfer results,
+@@ -174,6 +209,16 @@ pub fn record_transfer_result(
+     metrics: &WorkloadMetrics,
+     completed_count: &Arc<AtomicU64>,
+ ) {
++    if *phase == TestPhase::Measurement {
++        match result {
++            Ok(TransferResult::Success) => tally::note(latency_us),
++            Ok(TransferResult::InsufficientBalance) => {
++                tally::note(latency_us);
++                tally::REFUSED.fetch_add(1, Ordering::Relaxed);
++            }
++            _ => drop(tally::FAILED.fetch_add(1, Ordering::Relaxed)),
++        }
++    }
+     match result {
+         Ok(TransferResult::Success) => {
+             metrics.record_completed(latency_us, phase.as_str());
+diff --git a/common/src/config.rs b/common/src/config.rs
+index 20e2703..3892da7 100644
+--- a/common/src/config.rs
++++ b/common/src/config.rs
+@@ -9,6 +9,8 @@ pub struct Config {
+     pub postgresql: Option<PostgresqlConfig>,
+     #[serde(default)]
+     pub tigerbeetle: Option<TigerBeetleConfig>,
++    #[serde(default)]
++    pub mixtape: Option<MixtapeConfig>,
+     pub deployment: DeploymentConfig,
+     pub coordinator: CoordinatorConfig,
+     pub monitoring: MonitoringConfig,
+@@ -90,6 +92,7 @@ pub struct DatabaseConfig {
+ pub enum DatabaseType {
+     PostgreSQL,
+     TigerBeetle,
++    Mixtape,
+ }
+ 
+ #[derive(Debug, Clone, Deserialize, Serialize)]
+@@ -139,6 +142,16 @@ pub struct TigerBeetleConfig {
+     pub cluster_addresses: Vec<String>,
+ }
+ 
++#[derive(Debug, Clone, Deserialize, Serialize)]
++pub struct MixtapeConfig {
++    /// The system's directory (MX_ROOT)
++    pub root: String,
++    pub connections: usize,
++    /// Many transfers in one line, as TigerBeetle's client sends them
++    #[serde(default)]
++    pub batch: bool,
++}
++
+ #[derive(Debug, Clone, Deserialize, Serialize)]
+ pub struct DeploymentConfig {
+     #[serde(rename = "type")]
+@@ -225,6 +238,11 @@ impl Config {
+                     anyhow::bail!("cluster_addresses must not be empty");
+                 }
+             }
++            DatabaseType::Mixtape => {
++                if self.mixtape.as_ref().is_none_or(|m| m.connections == 0) {
++                    anyhow::bail!("Mixtape requires a [mixtape] section with connections >= 1");
++                }
++            }
+         }
+ 
+         // Validate deployment-specific configuration
