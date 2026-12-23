@@ -92,10 +92,32 @@ defmodule Mixtape.ServerTest do
   end
 
   test "the lock itself, taken by four within the same moment, over and over, is only ever one's" do
-    # Many roots side by side: what goes wrong here goes wrong within microseconds.
-    took = for(_ <- 1..12, do: fresh_root("race")) |> Enum.map(fn root -> Task.async(fn -> for _ <- 1..60, do: contest(root) end) end) |> Task.await_many(60_000) |> List.flatten()
+    # As on a machine with too much to do: whoever goes for it stands still for a while at
+    # one step in five, longer than anybody would think of waiting.
+    :persistent_term.put(:mx_lock_stall, fn -> if(:rand.uniform(5) == 1, do: Process.sleep(Enum.random(1..80))) end)
+    on_exit(fn -> :persistent_term.erase(:mx_lock_stall) end)
+    took = for(_ <- 1..40, do: fresh_root("race")) |> Enum.map(fn root -> Task.async(fn -> for _ <- 1..9, do: contest(root) end) end) |> Task.await_many(patience(60_000)) |> List.flatten()
     assert Enum.max(took) == 1, "the lock was had by #{Enum.max(took)} at once, in #{Enum.count(took, &(&1 > 1))} of #{length(took)} contests"
-    assert Enum.sum(took) > length(took) / 2, "nobody got it most of the time: #{Enum.sum(took)} of #{length(took)}"
+    assert Enum.sum(took) > length(took) * 0.9, "too often nobody got it: #{Enum.sum(took)} of #{length(took)}"
+  end
+
+  test "however often somebody looks, the lock stays with whoever has it, until they are gone" do
+    root = fresh_root("looked")
+    File.mkdir_p!(root)
+    Process.flag(:trap_exit, true)
+    {:ok, holder} = Mixtape.Lock.start_link(root)
+    assert Enum.all?(1..300, fn _ -> Mixtape.Lock.taken?(root) end)
+    assert {:error, {:already_running, _}} = Mixtape.Lock.start_link(root)
+    Process.exit(holder, :kill)
+    wait_until("the lock to be free", 2_000, fn -> not Mixtape.Lock.taken?(root) end)
+    assert {:ok, next} = Mixtape.Lock.start_link(root)
+    GenServer.stop(next)
+
+    # An older Mixtape's lock is a socket of another kind.
+    {:ok, older} = :gen_tcp.listen(0, ifaddr: {:local, String.to_charlist(Path.join(root, "lock"))})
+    assert {:error, {:already_running, _}} = Mixtape.Lock.start_link(root)
+    :gen_tcp.close(older)
+    assert {:ok, _} = Mixtape.Lock.start_link(root)
   end
 
   # Four go for one lock, each up to 0.4 ms after the first. How many have it then?
