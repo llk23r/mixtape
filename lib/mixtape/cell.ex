@@ -85,6 +85,8 @@ defmodule Mixtape.Cell do
 
   # Load the last checkpoint, then run the recorded steps again, in recorded order.
   defp recover(st) do
+    # A save cut short by the end of the last process is of no use to anybody.
+    for name <- File.ls!(st.dir), name =~ ~r/\Astate\.\d+\.tmp\z/, do: Mixtape.Disk.rm(Path.join(st.dir, name))
     {ck, cks} = checkpoints(st)
     # Retries among the steps this recovery need not run again, but an older one would.
     again = for i <- (List.last(cks).n + 1)..ck.n//1, rec = Log.term(Log.read(st.steps, i)), rec["retry"], [name, seq] = rec["in"], do: {i, name, seq}

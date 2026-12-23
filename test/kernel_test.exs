@@ -367,8 +367,11 @@ defmodule Mixtape.KernelTest do
       wait_until("it to save itself", 3_000, fn -> Enum.max(Mixtape.Kernel.checkpoints(dir)) > last - 64 end)
     end
 
+    # As a save leaves it that was cut short.
+    File.write!(Path.join(dir, "state.77.tmp"), "half")
     Mixtape.ctl("/h/a", %{"op" => "kill"})
     assert %{n: 9400, state: {9400, map}} = Mixtape.peek("/h/a")
+    refute File.exists?(Path.join(dir, "state.77.tmp"))
     assert map[9400] == 9399
     for %{"ev" => "recovered", "reran" => again} <- lines(root, "cells/h/a/events.log"), do: assert(again < 64)
   end

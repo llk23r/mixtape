@@ -112,6 +112,9 @@ defmodule Mixtape.CopyTest do
     send(feeder, :enough)
     n = receive(do: ({:fed, n} -> n), after: (60_000 -> flunk("it did not go on")))
     wait_until("all of it", 20_000, fn -> Mixtape.n("/w/sink") == n end)
+    # A Cell saves what it did soon after there is nothing more to do.
+    saved = fn cell -> root |> Path.join("cells/w/#{cell}") |> Mixtape.Kernel.checkpoints() |> Enum.max() end
+    wait_until("both to be saved", 5_000, fn -> saved.("chain") > n - 8 and saved.("sink") > n - 8 end)
     # At rest, and all of it passed on.
     Mixtape.halt()
     a = ours(root)
