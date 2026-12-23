@@ -67,6 +67,7 @@ What an outside program keeps in `files/` is not the system's and is not copied.
 ## Being a service
 
 - **The system is in one piece.** Its processes share what is in memory, so when one dies all start again from the disk, which is the same as a crash and is guarded as one. When that does not help the VM ends (`Mixtape.main`). Watching a process and starting it again is the service manager's job.
+- **The disk says how it is written** (`format`). A Mixtape reads only formats it knows, and refuses a newer one before reading or writing anything: misread, it would be written over. A change to the disk raises the number, with a step up from the one before.
 - **The lock is a socket somebody listens on** (`Mixtape.Lock`), not a pid in a file. Only the living answer.
 
 ## Forgetting

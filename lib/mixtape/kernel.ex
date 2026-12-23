@@ -121,10 +121,44 @@ defmodule Mixtape.Kernel do
   def init(opts) do
     Process.flag(:trap_exit, true)
     root = Keyword.fetch!(opts, :root)
-    File.mkdir_p!(Path.join(root, "gen"))
-    File.mkdir_p!(Path.join(root, "cells"))
     :persistent_term.put(:mx_root, root)
     Disk.tables()
+
+    case format(root) do
+      :ok -> start(root)
+      {:error, why} -> {:stop, {:format, why}}
+    end
+  end
+
+  # The format the files are written in, in the file `format`. A system without it was
+  # written before there was one, in format 1. A Mixtape reads only formats it knows: one
+  # written by a newer Mixtape (an upgrade, then a step back) would be misread, and written
+  # over. A change to what is on the disk raises @format, with a step from the one before.
+  @format 1
+  def format(root) do
+    file = Path.join(root, "format")
+
+    case File.read(file) do
+      {:error, :enoent} ->
+        File.mkdir_p!(root)
+        Disk.durable!(file, "#{@format}\n")
+        :ok
+
+      {:ok, text} ->
+        case Integer.parse(text) do
+          {n, _} when n in 1..@format -> :ok
+          {n, _} when n > @format -> {:error, "#{root} is in format #{n}, written by a newer Mixtape; this one reads up to format #{@format}. Start it with that Mixtape or a newer one."}
+          _ -> {:error, "#{root}/format says #{inspect(String.trim(text))}, which is not a format"}
+        end
+
+      {:error, why} ->
+        {:error, "#{file} cannot be read: #{:file.format_error(why)}"}
+    end
+  end
+
+  defp start(root) do
+    File.mkdir_p!(Path.join(root, "gen"))
+    File.mkdir_p!(Path.join(root, "cells"))
     Mixtape.Copy.prepare(root)
     unless File.exists?(Path.join(root, "id")), do: Disk.durable!(Path.join(root, "id"), Base.encode16(:crypto.strong_rand_bytes(16), case: :lower))
     :persistent_term.put(:mx_t0, System.monotonic_time(:millisecond))

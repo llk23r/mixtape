@@ -13,7 +13,7 @@ defmodule Mixtape.Snapshot do
 
   alias Mixtape.Disk
 
-  @tops ["cells", "gen", "kept", "cut", "journal", "limits", "id", "clean"]
+  @tops ["cells", "gen", "kept", "cut", "journal", "limits", "id", "clean", "format"]
 
   @doc "Is this file, named from the root, the system's own? Not the lock, the door, or what an outside program has in `files/`."
   def ours?(rel) do

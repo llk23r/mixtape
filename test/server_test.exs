@@ -139,4 +139,38 @@ defmodule Mixtape.ServerTest do
     assert {said, 1} = Task.await(task, 20_000)
     assert said =~ "could not start again"
   end
+
+  test "files written by a newer Mixtape are not read, and not touched; older ones are, and say what they are" do
+    # A system from before there was a format: it opens, and is format 1 from then on.
+    root = fresh_root("format")
+    {:ok, _} = Mixtape.boot(root)
+    {:ok, g} = Mixtape.gen("def init, do: 0\ndef step(n, _b, _), do: {n + 1, []}")
+    :ok = Mixtape.spawn("/f/c", g)
+    :ok = Mixtape.inlet("/f/c", "in")
+    for _ <- 1..3, do: {:ok, _} = Mixtape.send("/f/c", "in", %{})
+    :ok = Mixtape.sync()
+    Mixtape.halt()
+    assert File.read!(Path.join(root, "format")) == "1\n"
+    File.rm!(Path.join(root, "format"))
+    {:ok, _} = Mixtape.boot(root)
+    wait_until("it to come back", 5_000, fn -> Mixtape.n("/f/c") == 3 end)
+    assert File.read!(Path.join(root, "format")) == "1\n"
+
+    # A backup says its format too.
+    to = fresh_root("format-backup")
+    {:ok, _} = Mixtape.backup(to)
+    assert File.read!(Path.join(to, "format")) == "1\n"
+    Mixtape.halt()
+
+    # Written by a newer one: refused in words, and nothing of it changed.
+    File.write!(Path.join(root, "format"), "2\n")
+    before = for f <- Path.wildcard(Path.join(root, "**"), match_dot: true), File.regular?(f), Path.basename(f) != "door.sock", into: %{}, do: {f, File.read!(f)}
+    Process.flag(:trap_exit, true)
+    assert {:error, why} = Mixtape.boot(root)
+    assert inspect(why) =~ "format 2" and inspect(why) =~ "newer Mixtape"
+    after_ = for f <- Path.wildcard(Path.join(root, "**"), match_dot: true), File.regular?(f), Path.basename(f) != "door.sock", into: %{}, do: {f, File.read!(f)}
+    assert before == after_, "a refused start changed #{inspect(Map.keys(after_) -- Map.keys(before))} #{inspect(for {f, b} <- before, after_[f] != b, do: f)}"
+
+    {_, 1} = System.cmd(Path.expand("bin/mx"), ["up"], env: [{"MX_ROOT", root}], stderr_to_stdout: true) |> tap(fn {out, _} -> assert out =~ "newer Mixtape" end)
+  end
 end

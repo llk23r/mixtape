@@ -181,6 +181,7 @@ TimeoutStopSec=60
 - **Is it well?** `mx sync` exits with 0 when the system answers and what it has is safe on the disk. For the Cells, follow the events (see "Noticing").
 - **Set `keep_mb`** (above), and leave room on the disk for twice that for each Cell.
 - **A sender hears when it is too fast.** A send to an inlet that is at its cap is answered `{"error":":full"}` and was not taken: wait a little and send it again.
+- **Upgrading Mixtape.** Stop the system, put the new Mixtape in place, start it: it reads what the old one wrote. Going back to an older Mixtape after a newer one changed the files' `format` is refused, in words, and nothing is touched; start it with the newer one.
 - **Backups.** `mx backup /backups/monday` writes everything, as it is at one moment, to a new directory while the system runs. To use one, start a system on it (`MX_ROOT=/backups/monday mx up`), after copying it if you want to keep it. Do not copy a running system with `cp` or `rsync`: the files would be from different moments.
 - **The door is a file only its owner can write to**, and whoever can write to it can run programs. There is no network port. The files under the root are as readable as you make that directory.
 
@@ -245,7 +246,7 @@ cells/shop/totals/
 
 A long log is in more than one file: `steps.log` holds the newest lines, and `steps.log.1-9000` lines 1 to 9000 (sealed at 8 MB, sooner under a small `keep_mb`). `mx steps`, `events` and `ctl` read across them. Follow one by hand with `tail -F`, not `tail -f`.
 
-At the root: `gen/` holds every program, `kept/` every kept file, `cut` says how far each log is safe, `events.log` records every Cell's events and, after a crash, which lines of which logs were dropped (`unclean_shutdown`), `door` names the socket, `limits` holds the system's own `keep_mb`, `journal` the newest lines of every log until they are safe in their own files, `id` which system this is, `copy` where its copy is. Beside a root that is a copy there are `NAME.standby/` and `NAME.a` or `NAME.b`, which the name leads to.
+At the root: `gen/` holds every program, `kept/` every kept file, `cut` says how far each log is safe, `events.log` records every Cell's events and, after a crash, which lines of which logs were dropped (`unclean_shutdown`), `door` names the socket, `limits` holds the system's own `keep_mb`, `journal` the newest lines of every log until they are safe in their own files, `id` which system this is, `copy` where its copy is, `format` how its files are written. Beside a root that is a copy there are `NAME.standby/` and `NAME.a` or `NAME.b`, which the name leads to.
 
 In `mx top`, RED is reductions per step: the VM's unit of work, about one function call. Unlike wall time it does not move with machine load, so it is the number to compare.
 

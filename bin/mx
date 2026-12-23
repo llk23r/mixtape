@@ -85,7 +85,7 @@ case "$cmd" in
           vm=$!
           # A long journal takes a while: wait for as long as it is at it.
           while kill -0 $vm 2>/dev/null; do alive && break; sleep 0.1; done
-          alive && echo "up: $R" || { echo "did not come up, see $R/node.log"; exit 1; } ;;
+          alive && echo "up: $R" || { grep -m1 '^mixtape: ' "$R/node.log"; echo "did not come up, see $R/node.log"; exit 1; } ;;
   run)    [ -e "$ROOT.standby/id" ] || mkdir -p "$ROOT"; R="$(abs "$ROOT")"; cd "$HERE" && exec mix run --no-halt -e 'Mixtape.main(hd(System.argv()))' "$R" < /dev/null ;;
   down)   ask '{"op":"halt"}' >/dev/null || exit 0
           pid=$(cat "$ROOT/pid" 2>/dev/null)

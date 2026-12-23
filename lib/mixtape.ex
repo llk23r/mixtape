@@ -69,7 +69,7 @@ defmodule Mixtape do
   end
 
   defp say({:shutdown, {:failed_to_start_child, _, why}}), do: say(why)
-  defp say({kind, text}) when kind in [:already_running, :no_lock, :standby], do: text
+  defp say({kind, text}) when kind in [:already_running, :no_lock, :standby, :format], do: text
   defp say({%{__exception__: true} = e, [_ | _] = stack}), do: Exception.format(:error, e, Enum.take(stack, 6))
   defp say(why), do: inspect(why, limit: 20)
 
