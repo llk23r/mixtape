@@ -128,7 +128,9 @@ defmodule Mixtape.PlugTest do
     assert sh(root, ["spawn", "/p/sink", Path.join(dir, "sink.ex"), ~s({"ckpt":32})]) == ~s({"ok":true})
     # Inlets deep enough that the senders never meet the cap: the "full wire" guard
     # tests back-pressure; this one tests crashes.
-    for inn <- @inlets, do: assert(sh(root, ["raw", JSON.encode!(%{"op" => "inlet", "to" => "/p/worker", "in" => inn, "cap" => 100_000})]) == ~s({"ok":true}))
+    for inn <- @inlets, do: assert(sh(root, ["inlet", "/p/worker", inn, "100000"]) == ~s({"ok":true}))
+    wires = root |> Path.join("cells/p/worker/wires") |> File.read!() |> JSON.decode!()
+    for inn <- @inlets, do: assert(wires["in"][inn]["cap"] == 100_000)
     assert sh(root, ["wire", "/p/worker", "out", "/p/sink", "items", "64"]) == ~s({"ok":true})
 
     promised =

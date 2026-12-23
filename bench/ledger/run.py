@@ -67,8 +67,12 @@ prometheus_port = 9090
 
 
 def load(*args):
-    out = sh(client, "--config", tmp / "config.toml", *args, env={**E, "RUST_LOG": "error,opentelemetry_sdk=off,opentelemetry_otlp=off"})
-    return next((l for l in out.splitlines() if l.startswith("RESULT")), out)
+    out = sh(client, "--config", tmp / "config.toml", *args, env={**E, "RUST_LOG": "warn,opentelemetry_sdk=off,opentelemetry_otlp=off"})
+    said = next((l for l in out.splitlines() if l.startswith("RESULT")), out)
+    if "failed=" in said and "failed=0" not in said:
+        # What went wrong, the first few times. A failure nobody can explain is a fault.
+        print(*[l for l in out.splitlines() if " WARN " in l or " ERROR " in l][:3], sep="\n", file=sys.stderr)
+    return said
 
 
 def size(path):

@@ -10,7 +10,7 @@
 #   mx wire <from> <output> <to> <input> [cap] [--delay ms]
 #                                                bind one Cell's output to a Cell's input. With --delay each line is read
 #                                                that much later: wire a Cell to itself this way and it can wake itself
-#   mx inlet <cell> <input>                      an input the outside world writes with `mx send`
+#   mx inlet <cell> <input> [cap]                an input the outside world writes with `mx send`
 #   mx tap <cell> <output>                       an output written to a plain log
 #   mx follow <log> <cell> <input>               make any log an input of a Cell, read at its own pace: <log> is
 #                                                events (every Cell's), <cell>:steps | :events | :ctl | :out/<name> | :in/<name>
@@ -100,7 +100,7 @@ case "$cmd" in
           W="\"from\":\"$2\",\"out\":\"$3\",\"to\":\"$4\",\"in\":\"$5\""; shift 5; CAP=1024; DELAY=null
           while [ $# -gt 0 ]; do case "$1" in --delay) DELAY="$2"; shift 2 ;; *) CAP="$1"; shift ;; esac; done
           ask "{\"op\":\"wire\",$W,\"cap\":$CAP,\"delay\":$DELAY}" ;;
-  inlet)  need $argc 3 "inlet <cell> <input>"; ask "{\"op\":\"inlet\",\"to\":\"$2\",\"in\":\"$3\"}" ;;
+  inlet)  need $argc 3 "inlet <cell> <input> [cap]"; ask "{\"op\":\"inlet\",\"to\":\"$2\",\"in\":\"$3\",\"cap\":${4:-1024}}" ;;
   tap)    need $argc 3 "tap <cell> <output>"; ask "{\"op\":\"tap\",\"from\":\"$2\",\"out\":\"$3\"}" ;;
   follow) need $argc 4 "follow <log> <cell> <input>   (<log>: events | <cell>:steps | <cell>:events | <cell>:out/<name>)"
           ask "{\"op\":\"follow\",\"log\":\"$2\",\"to\":\"$3\",\"in\":\"$4\"}" ;;
