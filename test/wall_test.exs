@@ -1,11 +1,11 @@
 defmodule Mixtape.WallTest do
   @moduledoc """
-  Guard: a program that computes can compute, and nothing else.
+  Guard: a program's mistake stays its own, and an outside program is walled.
 
-  It runs inside the system, so without a wall whoever can store a program could stop the
-  system, read and write its files, or run anything, and could do it while the program was
-  only being compiled. Each attack here is one way through, and each is refused before any
-  of it runs (`Mixtape.Pure`), by the system that is running.
+  A program that computes runs inside the system's VM, which has no walls inside it, so it
+  is not walled: it is bounded. Compiling it, and each of its steps, has a time and memory
+  limit, and one that no longer loads stops its own Cell. An outside program, which can
+  come from anyone, runs in its own process behind the operating system's wall.
   """
   use ExUnit.Case, async: false
   import Mixtape.Case
@@ -17,79 +17,21 @@ defmodule Mixtape.WallTest do
 
   defp step(body), do: "def init, do: 0\ndef step(s, b, ctx), do: " <> body
 
-  test "a program cannot act while it is compiled, reach out while it runs, or hold the system up" do
+  test "compiling a program is bounded in time and memory, and the system goes on" do
     root = fresh_root("wall")
     {:ok, _} = Mixtape.boot(root)
-    mark = Path.join(root, "owned")
 
-    attacks = [
-      # The body of a module, an attribute and a comprehension run while it compiles.
-      {"File.write!", "File.write!(#{inspect(mark)}, \"x\")\ndef step(s, _b, _), do: {s, []}"},
-      {"System.cmd",
-       "@x System.cmd(\"touch\", [#{inspect(mark)}])\ndef step(s, _b, _), do: {s, []}"},
-      {"@on_load", "@on_load :go\ndef go, do: :ok\ndef step(s, _b, _), do: {s, []}"},
-      {"defimpl",
-       "defimpl String.Chars, for: Integer do\ndef to_string(_), do: \"x\"\nend\ndef step(s, _b, _), do: {s, []}"},
-      {"require", "require Logger\ndef step(s, _b, _), do: {s, []}"},
-      # What it calls.
-      {":erlang.halt", step(":erlang.halt()")},
-      {"named only at run time",
-       step("(m = String.to_existing_atom(\"Elixir.System\"); m.halt())")},
-      {"apply", step("apply(System, :halt, [])")},
-      {"System.halt", step("(f = &System.halt/0; f.())")},
-      {"send", step("(send(self(), :x); {s, []})")},
-      {"receive", "def step(s, _b, _) do\n  receive do\n    x -> {x, []}\n  end\nend"},
-      {"String.to_atom", step("{String.to_atom(b[\"x\"]), []}")},
-      # Atoms are never freed: atoms from data fill the VM and stop it.
-      {"List.to_atom", step("{List.to_atom(String.to_charlist(b[\"x\"])), []}")},
-      # A module named as a value: the library calls functions by name on modules it
-      # finds in data (here Dict's update/4 on Agent, which calls a process).
-      {"Agent", step("{Enum.group_by([1], %{__struct__: Agent}, & &1), []}")},
-      {"Mix.Project", step("{%{__struct__: Mix.Project}, []}")},
-      # A stack trace a program made names a function, and Elixir calls it to format the error.
-      {"Exception.normalize",
-       step(
-         "{Exception.normalize(:error, :k, [{:m, :f, 0, [error_info: %{module: :persistent_term, function: :put}]}]), []}"
-       )},
-      {":erlang.raise",
-       step(
-         ":erlang.raise(:error, :k, [{:m, :f, 0, [error_info: %{module: :persistent_term, function: :put}]}])"
-       )},
-      {":erlang.error",
-       step(":erlang.error(:k, :none, error_info: %{module: :persistent_term, function: :put})")},
-      # Global settings, the machine's time zone.
-      {"URI.default_port", step("(URI.default_port(\"x\", 1); {s, []})")},
-      {":calendar.system_time_to_rfc3339", step("{:calendar.system_time_to_rfc3339(0), []}")},
-      {"Macro.__dbg__", step("{dbg(s), []}")},
-      # What it does while it compiles, in time and memory.
-      {"256 MB", "@x Stream.cycle([1]) |> Enum.to_list()\ndef step(s, _b, _), do: {s, []}"},
-      {"10 seconds",
-       "@x (fn f -> f.(f) end).(fn f -> f.(f) end)\ndef step(s, _b, _), do: {s, []}"}
-    ]
-
-    for {said, source} <- attacks do
-      result = Mixtape.gen(source)
-      assert match?({:error, _}, result), "let in: #{said}"
-      {:error, why} = result
+    for {said, source} <- [
+          {"256 MB",
+           "@x length(List.duplicate(0, 100_000_000))\ndef step(s, _b, _), do: {s, []}"},
+          {"10 seconds",
+           "@x (fn f -> f.(f) end).(fn f -> f.(f) end)\ndef step(s, _b, _), do: {s, []}"}
+        ] do
+      assert {:error, why} = Mixtape.gen(source)
       assert why =~ said, "#{said}: #{why}"
     end
 
-    refute File.exists?(mark), "something ran while it was compiled"
     assert File.ls!(Path.join(root, "gen")) == [], "nothing refused is kept"
-    assert to_string(1) == "1", "the protocol for everybody is untouched"
-
-    # A name that can stand for a module is only ever a field: this one fails as a step,
-    # and the system goes on.
-    {:ok, g} = Mixtape.gen(step("(m = Map; {m.halt, []})"))
-    :ok = Mixtape.spawn("/w/odd", g, %{"attempts" => 1})
-    :ok = Mixtape.inlet("/w/odd", "in")
-    {:ok, _} = Mixtape.send("/w/odd", "in", %{})
-
-    wait_until("the step to fail", 5_000, fn ->
-      Mixtape.sync() == :ok and
-        Enum.any?(lines(root, "events.log"), &(&1["ev"] in ["step_failed", "set_aside"]))
-    end)
-
     assert Process.whereis(Mixtape.Kernel)
 
     # What computes still computes, and reads its context.
@@ -196,22 +138,22 @@ defmodule Mixtape.WallTest do
     assert {:error, "door is true or false"} = Mixtape.spawn("/w/bad", probe, %{"door" => "yes"})
   end
 
-  test "a program stored before the wall, that it refuses, stops its own Cell and not the system; the Cell comes back" do
+  test "a stored program that no longer loads stops its own Cell and not the system; the Cell comes back" do
     root = fresh_root("wall-old")
     {:ok, _} = Mixtape.boot(root)
     {:ok, g} = Mixtape.gen(step("{s, []}"))
     {:ok, fine} = Mixtape.gen(step("{s + 1, []}"))
 
-    for cell <- ~w(/w/old /w/new /w/fine) do
+    for cell <- ~w(/w/old /w/new /w/deadly /w/fine) do
       :ok = Mixtape.spawn(cell, if(cell == "/w/fine", do: fine, else: g))
       :ok = Mixtape.inlet(cell, "in")
     end
 
     Mixtape.halt()
 
-    # The same name, now holding what an older system would have taken.
+    # The same name, now holding what does not compile (an older Elixir took it, say).
     bad = File.read!(Path.join([root, "gen", g <> ".ex"]))
-    File.write!(Path.join([root, "gen", g <> ".ex"]), step("{:erlang.halt(), []}"))
+    File.write!(Path.join([root, "gen", g <> ".ex"]), step("{s, [}"))
     :code.purge(Mixtape.Gen.module(g))
     :code.delete(Mixtape.Gen.module(g))
     {:ok, _} = Mixtape.boot(root)
@@ -227,7 +169,7 @@ defmodule Mixtape.WallTest do
     assert Process.whereis(Mixtape.Kernel), "the system is up"
     old = for e <- lines(root, "events.log"), e["cell"] == "/w/old", do: e
 
-    assert Enum.any?(old, &(&1["ev"] == "died" and &1["why"] =~ "may only compute")),
+    assert Enum.any?(old, &(&1["ev"] == "died" and &1["why"] =~ "line 2")),
            "it says why"
 
     {:ok, _} = Mixtape.send("/w/fine", "in", %{})
@@ -262,6 +204,25 @@ defmodule Mixtape.WallTest do
 
     assert Mixtape.n("/w/old") == 0
 
+    # Its deaths before are not counted against a new program: one that dies on the first
+    # line is tried again at once, sets it aside after three, and does the next. Counted
+    # on, each of the three deaths would rest it 8 s and more.
+    wait_until("three more tries", 15_000, fn ->
+      Mixtape.sync() == :ok and tries.("/w/deadly") >= 3
+    end)
+
+    {:ok, deadly} =
+      Mixtape.gen(step("if b[\"die\"], do: Process.exit(self(), :kill), else: {s + 1, []}"))
+
+    {:ok, _} = Mixtape.send("/w/deadly", "in", %{"die" => true})
+    {:ok, _} = Mixtape.send("/w/deadly", "in", %{})
+    from = System.system_time(:millisecond)
+    :ok = Mixtape.ctl("/w/deadly", %{"op" => "exec", "gen" => deadly})
+    wait_until("the line after the one that kills", 6_000, fn -> Mixtape.n("/w/deadly") == 2 end)
+
+    assert System.system_time(:millisecond) - from < 8_000,
+           "it rested for deaths that were not its own"
+
     # And what was wrong passing (here, its program as it was), it comes back by itself.
     File.write!(Path.join([root, "gen", g <> ".ex"]), bad)
     {:ok, _} = Mixtape.send("/w/old", "in", %{})
@@ -269,5 +230,54 @@ defmodule Mixtape.WallTest do
     wait_until("the resting Cell to come back by itself", 10_000, fn ->
       Mixtape.n("/w/old") == 1
     end)
+  end
+
+  test "a Cell that says nothing runs bounded in memory and time; null takes a bound away" do
+    root = fresh_root("wall-bounds")
+    {:ok, _} = Mixtape.boot(root)
+    {:ok, g} = Mixtape.gen(step("{s, []}"))
+    :ok = Mixtape.spawn("/b/plain", g)
+    :ok = Mixtape.spawn("/b/free", g, %{"heap_mb" => nil, "time_ms" => nil})
+    pid = fn cell -> :ets.lookup_element(:mx_cells, cell, 2) end
+    heap = fn cell -> Process.info(pid.(cell), :max_heap_size) |> elem(1) |> Map.fetch!(:size) end
+
+    wait_until("both to run", 5_000, fn ->
+      is_pid(pid.("/b/plain")) and is_pid(pid.("/b/free"))
+    end)
+
+    assert heap.("/b/plain") * :erlang.system_info(:wordsize) == 1024 * 1_048_576,
+           "a Cell that says nothing holds at most 1 GB"
+
+    assert Mixtape.Kernel.config("/b/plain").limits["time_ms"] == 30_000
+    assert heap.("/b/free") == 0, "null takes the bound away"
+    assert Mixtape.Kernel.config("/b/free").limits["time_ms"] == nil
+  end
+
+  test "a step that grows past its memory is stopped alone: its line is set aside, its Cell and the others go on" do
+    root = fresh_root("wall-grow")
+    {:ok, _} = Mixtape.boot(root)
+
+    {:ok, g} =
+      Mixtape.gen(
+        step(
+          "if b[\"grow\"], do: {length(List.duplicate(0, 100_000_000)), []}, else: {s + 1, []}"
+        )
+      )
+
+    :ok = Mixtape.spawn("/g/grow", g, %{"heap_mb" => 50})
+    :ok = Mixtape.spawn("/g/other", g)
+    for cell <- ~w(/g/grow /g/other), do: :ok = Mixtape.inlet(cell, "in")
+    {:ok, _} = Mixtape.send("/g/grow", "in", %{"grow" => true})
+    for cell <- ~w(/g/grow /g/other), do: {:ok, _} = Mixtape.send(cell, "in", %{})
+
+    wait_until("both to go on", 15_000, fn ->
+      Mixtape.n("/g/grow") == 2 and Mixtape.n("/g/other") == 1
+    end)
+
+    Mixtape.sync()
+    died = for %{"ev" => "died"} = e <- lines(root, "events.log"), do: {e["cell"], e["in_step"]}
+
+    assert died == List.duplicate({"/g/grow", true}, 3),
+           "three tries, and nobody else: #{inspect(died)}"
   end
 end

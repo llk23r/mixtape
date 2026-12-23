@@ -328,7 +328,7 @@ defmodule Mixtape.Why do
     mod = Module.concat(__MODULE__, "H" <> hash)
 
     unless :erlang.function_exported(mod, :step, 3) do
-      with {:error, why} <- Mixtape.Pure.read(source), do: raise(ArgumentError, why)
+      with {:error, why} <- Mixtape.Gen.read(source), do: raise(ArgumentError, why)
 
       Code.with_diagnostics(fn ->
         Code.compile_quoted({:defmodule, [], [mod, [do: instrument(source)]]}, "why/#{hash}.ex")

@@ -53,12 +53,18 @@ defmodule Mixtape.Kernel do
   def now, do: System.monotonic_time(:millisecond) - :persistent_term.get(:mx_t0) + 1
   def event(path, map), do: GenServer.cast(__MODULE__, {:event, path, map})
 
+  # What a Cell gets when it says nothing: one step runs at most 30 s and holds at
+  # most 1 GB, so one program that loops or grows stops alone, not the system (whose
+  # Cells share one VM), and the line it was on is set aside after `attempts`.
+  # null in a Cell's limits takes a bound away.
+  @bounds %{"time_ms" => 30_000, "heap_mb" => 1024}
+
   def config(path) do
     dir = dir(path)
 
     %{
       gen: dir |> Path.join("gen") |> File.read!() |> String.trim(),
-      limits: read_json(Path.join(dir, "limits")),
+      limits: Map.merge(@bounds, read_json(Path.join(dir, "limits"))),
       wires: read_json(Path.join(dir, "wires"))
     }
   end
@@ -368,7 +374,7 @@ defmodule Mixtape.Kernel do
     end
   end
 
-  # A stored program the wall refuses (one stored before it was there) stops its Cell, not the system.
+  # A stored program that no longer loads (under a newer Elixir, say) stops its Cell, not the system.
   def handle_call({:load_gen, hash}, _from, st) do
     {:reply, Gen.compile(hash), st}
   rescue
@@ -651,7 +657,8 @@ defmodule Mixtape.Kernel do
               Disk.durable!(Path.join(dir(path), "gen"), gen <> "\n")
               reload(path)
               wake(path)
-              {:reply, :ok, st}
+              # A new program is a new start: its deaths are its own.
+              {:reply, :ok, %{st | stuck: Map.delete(st.stuck, path)}}
             end
           else
             {:reply, {:error, "no generation #{cmd["gen"]}"}, st}

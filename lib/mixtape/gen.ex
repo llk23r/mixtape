@@ -71,14 +71,70 @@ defmodule Mixtape.Gen do
         mod
 
       true ->
-        # Only what may run here is compiled, and only what computes is kept (Mixtape.Pure).
-        with {:ok, quoted} <- Mixtape.Pure.read(File.read!(file(hash, :ex))),
-             {:ok, _} <- Mixtape.Pure.compile(mod, quoted, "gen/#{hash}.ex") do
+        with {:ok, quoted} <- read(File.read!(file(hash, :ex))),
+             {:ok, _} <- build(mod, quoted, "gen/#{hash}.ex") do
           unless :erlang.function_exported(mod, :step, 3), do: raise(ArgumentError, "generation #{hash} defines no step/3")
           mod
         else
           {:error, why} -> raise ArgumentError, why
         end
     end
+  end
+
+  @doc "A program's text, ready to build: `{:ok, quoted}` or `{:error, why}`."
+  def read(source) do
+    case Code.string_to_quoted(source, columns: false) do
+      {:ok, quoted} -> {:ok, quoted}
+      {:error, {meta, msg, token}} -> {:error, "line #{meta[:line]}: #{inspect(msg) |> String.trim("\"")}#{token}"}
+    end
+  end
+
+  # What a program can be is not listed: a program that reads the clock or chance is
+  # caught by running its steps twice (Cell), one that loops or grows is stopped by
+  # its own limits, and only the system's user can store one (the door). Compiling
+  # runs code too, so it is bounded the same way, in a process of its own.
+  @doc "Build `quoted` as `module`, within 10 s and 256 MB. `{:ok, binary}` or `{:error, why}`."
+  def build(module, quoted, file) do
+    me = self()
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.flag(:max_heap_size, %{size: div(256 * 1024 * 1024, :erlang.system_info(:wordsize)), kill: true, error_logger: false})
+
+        result =
+          try do
+            {result, _} = Code.with_diagnostics(fn -> Code.compile_quoted({:defmodule, [], [module, [do: quoted]]}, file) end)
+            {:ok, result}
+          rescue
+            e -> {:error, Exception.message(e)}
+          end
+
+        send(me, {self(), result})
+      end)
+
+    receive do
+      {^pid, {:ok, [{^module, binary} | _]}} ->
+        Process.demonitor(ref, [:flush])
+        {:ok, binary}
+
+      {^pid, {:error, why}} ->
+        Process.demonitor(ref, [:flush])
+        unload(module)
+        {:error, why}
+
+      {:DOWN, ^ref, _, _, why} ->
+        unload(module)
+        {:error, "compiling it went past 256 MB (#{inspect(why)})"}
+    after
+      10_000 ->
+        Process.exit(pid, :kill)
+        unload(module)
+        {:error, "compiling it took more than 10 seconds"}
+    end
+  end
+
+  defp unload(module) do
+    :code.purge(module)
+    :code.delete(module)
   end
 end
