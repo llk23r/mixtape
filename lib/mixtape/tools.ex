@@ -768,7 +768,11 @@ defmodule Mixtape.Tools do
     mod = Gen.module(Gen.hash(source))
 
     unless :erlang.function_exported(mod, :step, 3) do
-      Code.compile_string("defmodule #{inspect(mod)} do\n#{source}\nend", "try")
+      with {:ok, quoted} <- Mixtape.Pure.read(source), {:ok, _} <- Mixtape.Pure.compile(mod, quoted, "try") do
+        :ok
+      else
+        {:error, why} -> raise ArgumentError, why
+      end
     end
 
     mod

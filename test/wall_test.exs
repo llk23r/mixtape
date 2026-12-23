@@ -1,0 +1,99 @@
+defmodule Mixtape.WallTest do
+  @moduledoc """
+  Guard: a program that computes can compute, and nothing else.
+
+  It runs inside the system, so without a wall whoever can store a program could stop the
+  system, read and write its files, or run anything, and could do it while the program was
+  only being compiled. Each attack here is one way through, and each is refused before any
+  of it runs (`Mixtape.Pure`), by the system that is running.
+  """
+  use ExUnit.Case, async: false
+  import Mixtape.Case
+
+  @moduletag timeout: 60_000
+  setup do
+    on_exit(fn -> if Process.whereis(Mixtape.Sup), do: Supervisor.stop(Mixtape.Sup) end)
+  end
+
+  defp step(body), do: "def init, do: 0\ndef step(s, b, ctx), do: " <> body
+
+  test "a program cannot act while it is compiled, reach out while it runs, or hold the system up" do
+    root = fresh_root("wall")
+    {:ok, _} = Mixtape.boot(root)
+    mark = Path.join(root, "owned")
+
+    attacks = [
+      # The body of a module, an attribute and a comprehension run while it compiles.
+      {"File.write!", "File.write!(#{inspect(mark)}, \"x\")\ndef step(s, _b, _), do: {s, []}"},
+      {"System.cmd", "@x System.cmd(\"touch\", [#{inspect(mark)}])\ndef step(s, _b, _), do: {s, []}"},
+      {"@on_load", "@on_load :go\ndef go, do: :ok\ndef step(s, _b, _), do: {s, []}"},
+      {"defimpl", "defimpl String.Chars, for: Integer do\ndef to_string(_), do: \"x\"\nend\ndef step(s, _b, _), do: {s, []}"},
+      {"require", "require Logger\ndef step(s, _b, _), do: {s, []}"},
+      # What it calls.
+      {":erlang.halt", step(":erlang.halt()")},
+      {"named only at run time", step("(m = String.to_existing_atom(\"Elixir.System\"); m.halt())")},
+      {"apply", step("apply(System, :halt, [])")},
+      {"System.halt", step("(f = &System.halt/0; f.())")},
+      {"send", step("(send(self(), :x); {s, []})")},
+      {"receive", "def step(s, _b, _) do\n  receive do\n    x -> {x, []}\n  end\nend"},
+      {"String.to_atom", step("{String.to_atom(b[\"x\"]), []}")},
+      {"Macro.__dbg__", step("{dbg(s), []}")},
+      # What it does while it compiles, in time and memory.
+      {"256 MB", "@x Stream.cycle([1]) |> Enum.to_list()\ndef step(s, _b, _), do: {s, []}"},
+      {"10 seconds", "@x (fn f -> f.(f) end).(fn f -> f.(f) end)\ndef step(s, _b, _), do: {s, []}"}
+    ]
+
+    for {said, source} <- attacks do
+      assert {:error, why} = Mixtape.gen(source), "let in: #{said}"
+      assert why =~ said, "#{said}: #{why}"
+    end
+
+    refute File.exists?(mark), "something ran while it was compiled"
+    assert File.ls!(Path.join(root, "gen")) == [], "nothing refused is kept"
+    assert to_string(1) == "1", "the protocol for everybody is untouched"
+
+    # A name that can stand for a module is only ever a field: this one fails as a step,
+    # and the system goes on.
+    {:ok, g} = Mixtape.gen(step("(m = System; {m.halt, []})"))
+    :ok = Mixtape.spawn("/w/odd", g, %{"attempts" => 1})
+    :ok = Mixtape.inlet("/w/odd", "in")
+    {:ok, _} = Mixtape.send("/w/odd", "in", %{})
+    wait_until("the step to fail", 5_000, fn -> Mixtape.sync() == :ok and Enum.any?(lines(root, "events.log"), &(&1["ev"] in ["step_failed", "set_aside"])) end)
+    assert Process.whereis(Mixtape.Kernel)
+
+    # What computes still computes, and reads its context.
+    {:ok, g} = Mixtape.gen("def init, do: 0\ndef step(n, b, ctx), do: {n + b[\"v\"], [{\"out\", %{\"sum\" => n + b[\"v\"], \"n\" => ctx.n}}]}")
+    :ok = Mixtape.spawn("/w/sum", g)
+    :ok = Mixtape.inlet("/w/sum", "in")
+    {:ok, out} = Mixtape.tap("/w/sum", "out")
+    for v <- 1..3, do: {:ok, _} = Mixtape.send("/w/sum", "in", %{"v" => v})
+    wait_until("three sums", 5_000, fn -> Mixtape.sync() == :ok and length(lines(root, out)) == 3 end)
+    assert List.last(lines(root, out))["body"] == %{"sum" => 6, "n" => 3}
+  end
+
+  test "a program stored before the wall, that it refuses, stops its own Cell and not the system" do
+    root = fresh_root("wall-old")
+    {:ok, _} = Mixtape.boot(root)
+    {:ok, g} = Mixtape.gen(step("{s, []}"))
+    :ok = Mixtape.spawn("/w/old", g)
+    {:ok, fine} = Mixtape.gen(step("{s + 1, []}"))
+    :ok = Mixtape.spawn("/w/fine", fine)
+    :ok = Mixtape.inlet("/w/fine", "in")
+    Mixtape.halt()
+
+    # The same name, now holding what an older system would have taken.
+    File.write!(Path.join([root, "gen", g <> ".ex"]), step("{:erlang.halt(), []}"))
+    :code.purge(Mixtape.Gen.module(g))
+    :code.delete(Mixtape.Gen.module(g))
+    {:ok, _} = Mixtape.boot(root)
+    Process.sleep(500)
+    assert Process.whereis(Mixtape.Kernel), "the system is up"
+    assert Mixtape.sync() == :ok
+    {:ok, _} = Mixtape.send("/w/fine", "in", %{})
+    wait_until("the other Cell to step", 5_000, fn -> Mixtape.n("/w/fine") == 1 end)
+    Mixtape.sync()
+    old = for e <- lines(root, "events.log"), e["cell"] == "/w/old", do: e
+    assert Enum.any?(old, &(&1["ev"] == "died" and &1["why"] =~ "may only compute")), "it says why"
+    wait_until("it to be given up on", 5_000, fn -> Mixtape.sync() == :ok and Enum.any?(lines(root, "events.log"), &(&1["cell"] == "/w/old" and &1["ev"] == "broken")) end)
+  end
+end

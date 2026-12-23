@@ -320,17 +320,7 @@ defmodule Mixtape.Kernel do
 
     try do
       Gen.compile(hash)
-
-      case kind == :ex && Process.delete({:mx_impure, hash}) do
-        calls when is_list(calls) and calls != [] ->
-          :code.purge(Gen.module(hash))
-          :code.delete(Gen.module(hash))
-          Disk.rm(file)
-          {:reply, {:error, "this program would not give the same result for the same input: it calls #{Enum.join(calls, ", ")}. Use ctx.now for the time; no clock, random numbers, files or environment."}, st}
-
-        _ ->
-          {:reply, {:ok, hash}, st}
-      end
+      {:reply, {:ok, hash}, st}
     rescue
       e ->
         Disk.rm(file)
@@ -338,7 +328,12 @@ defmodule Mixtape.Kernel do
     end
   end
 
-  def handle_call({:load_gen, hash}, _from, st), do: {:reply, Gen.compile(hash), st}
+  # A stored program the wall refuses (one stored before it was there) stops its Cell, not the system.
+  def handle_call({:load_gen, hash}, _from, st) do
+    {:reply, Gen.compile(hash), st}
+  rescue
+    e -> {:reply, {:error, Exception.message(e)}, st}
+  end
 
   def handle_call({:spawn, path, hash, limits}, _from, st) do
     cond do

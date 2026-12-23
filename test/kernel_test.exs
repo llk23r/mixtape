@@ -713,20 +713,32 @@ defmodule Mixtape.KernelTest do
     IO.puts("\n    notice guard: #{length(said)} alerts, each once: #{inspect(said)}")
   end
 
-  # Reads the clock itself instead of using ctx.now, through apply, so that only the
-  # run-time check can see it: two runs of the same step differ.
+  # Reads the clock itself instead of using ctx.now, through apply. The wall refuses it
+  # (Mixtape.Pure); sneak!/1 puts it in behind the wall, as a hole in it would, or a VM
+  # that computes differently, so that the run-time check is shown to catch it too.
   @clock ~S'''
   def init, do: 0
   def step(n, body, _ctx), do: {n + 1, [{"out", %{"v" => body["v"], "at" => apply(String.to_existing_atom("Elixir.System"), :system_time, [:nanosecond])}}]}
   '''
 
+  defp sneak!(source) do
+    hash = gen!("def init, do: 0\ndef step(n, _b, _ctx), do: {n, []}\n# stands for #{:erlang.phash2(source)}")
+    mod = Mixtape.Gen.module(hash)
+    :code.purge(mod)
+    :code.delete(mod)
+    Code.compile_string("defmodule #{inspect(mod)} do\n#{source}\nend", "sneaked")
+    hash
+  end
+
   test "a program that calls the clock or random numbers directly is refused when it is stored" do
     root = fresh_root("impure")
     {:ok, _} = Mixtape.boot(root)
     assert {:error, why} = Mixtape.gen("def step(s, b, _ctx), do: {s, [{\"out\", %{\"at\" => DateTime.utc_now() |> to_string(), \"b\" => b}}]}")
-    assert why =~ "DateTime.utc_now/0" and why =~ "ctx.now"
+    assert why =~ "DateTime.utc_now" and why =~ "ctx.now"
     assert {:error, why} = Mixtape.gen("def step(s, b, _ctx), do: {s, [{\"out\", %{\"pick\" => Enum.random([1, 2]), \"b\" => b}}]}")
-    assert why =~ "Enum.random/1"
+    assert why =~ "Enum.random"
+    assert {:error, why} = Mixtape.gen(@clock)
+    assert why =~ "apply"
     assert File.ls!(Path.join(root, "gen")) == [], "nothing refused is kept"
     assert {:ok, _} = Mixtape.gen("def step(s, b, ctx), do: {s, [{\"out\", %{\"at\" => ctx.now, \"b\" => b}}]}")
   end
@@ -739,7 +751,8 @@ defmodule Mixtape.KernelTest do
   test "repeatability: a program that gives different results for the same input is caught, live, in recovery and in try" do
     root = fresh_root("repeat")
     {:ok, _} = Mixtape.boot(root)
-    :ok = Mixtape.spawn("/r/clock", gen!(@clock), %{"ckpt" => 1_000})
+    clock = sneak!(@clock)
+    :ok = Mixtape.spawn("/r/clock", clock, %{"ckpt" => 1_000})
     :ok = Mixtape.spawn("/r/good", gen!(@clock_ctx), %{"ckpt" => 1_000})
     :ok = Mixtape.spawn("/ops/health", gen!(@health))
     :ok = Mixtape.follow("events", "/ops/health", "events")
@@ -771,8 +784,10 @@ defmodule Mixtape.KernelTest do
     Mixtape.sync()
     assert [%{"body" => %{"cell" => "/r/clock", "what" => "unrepeatable"}}] = lines(root, alerts)
 
-    # try: a candidate that reads the clock is refused before it goes anywhere near a Cell.
-    r = Mixtape.Tools.try(root, "/r/good", @clock)
+    # try: a candidate that reads the clock is refused before it goes anywhere near a Cell,
+    # by the wall, or by running it twice when it got past the wall.
+    assert_raise ArgumentError, ~r/apply/, fn -> Mixtape.Tools.try(root, "/r/good", @clock) end
+    r = Mixtape.Tools.try(root, "/r/good", clock)
     assert %{n: _} = r.swap.unrepeatable || r.fresh.unrepeatable
     assert Mixtape.Tools.try(root, "/r/good", @clock_ctx).swap.unrepeatable == nil
   end
