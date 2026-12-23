@@ -817,7 +817,7 @@ defmodule Mixtape.KernelTest do
 
     :ok = Mixtape.spawn("/ops/repair", gen!(@repair))
     :ok = Mixtape.follow("events", "/ops/repair", "events")
-    :ok = Mixtape.spawn("/ops/ctl", gen!(@ctl), %{"time_ms" => 10_000})
+    :ok = Mixtape.spawn("/ops/ctl", gen!(@ctl), %{"time_ms" => 10_000, "door" => true})
     :ok = Mixtape.wire("/ops/repair", "cmd", "/ops/ctl", "ask")
     {:ok, replies} = Mixtape.tap("/ops/ctl", "reply")
 
@@ -877,7 +877,7 @@ defmodule Mixtape.KernelTest do
     {:ok, out} = Mixtape.tap("/shop/totals", "out")
     :ok = Mixtape.spawn("/ops/repair", gen!(@repair))
     :ok = Mixtape.follow("events", "/ops/repair", "events")
-    :ok = Mixtape.spawn("/ops/ctl", gen!(@ctl), %{"time_ms" => 10_000})
+    :ok = Mixtape.spawn("/ops/ctl", gen!(@ctl), %{"time_ms" => 10_000, "door" => true})
     :ok = Mixtape.wire("/ops/repair", "cmd", "/ops/ctl", "ask")
     {:ok, _} = Mixtape.tap("/ops/ctl", "reply")
 

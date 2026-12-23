@@ -53,7 +53,7 @@ defmodule Mixtape.EdgeTest do
       {:ok, _} = Mixtape.boot(root, flush_ms: 3_600_000)
       # One Cell computes what to do, the next does it: the cause is two lines back.
       :ok = Mixtape.spawn("/e/decides", gen!(@passes))
-      :ok = Mixtape.spawn("/e/pays", gen!(if(unquote(kind) == :once, do: @once, else: @stay)), Map.put(unquote(Macro.escape(limits)), "env", %{"SEEN" => seen}))
+      :ok = Mixtape.spawn("/e/pays", gen!(if(unquote(kind) == :once, do: @once, else: @stay)), unquote(Macro.escape(limits)) |> Map.put("env", %{"SEEN" => seen}) |> Map.put("door", true))
       :ok = Mixtape.inlet("/e/decides", "in")
       :ok = Mixtape.wire("/e/decides", "out", "/e/pays", "ask")
       {:ok, _} = Mixtape.tap("/e/pays", "reply")

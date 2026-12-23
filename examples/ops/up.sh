@@ -23,7 +23,7 @@ if ! "$mx" ls | grep -qx /ops/repair; then
   # Self-repair: swaps back a program that goes wrong right after a swap.
   "$mx" spawn /ops/repair "$here/repair.ex"
   "$mx" follow events /ops/repair events
-  "$mx" spawn /ops/ctl "$here/ctl.sh" '{"time_ms":10000}'
+  "$mx" spawn /ops/ctl "$here/ctl.sh" '{"time_ms":10000,"door":true}'
   "$mx" wire /ops/repair cmd /ops/ctl ask
   "$mx" tap /ops/ctl reply
 fi

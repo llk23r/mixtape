@@ -14,7 +14,8 @@ defmodule Mixtape.Case do
   """
 
   def fresh_root(name) do
-    root = Path.join(System.tmp_dir!(), "mixtape-#{name}-#{System.unique_integer([:positive])}")
+    # The OS pid too: guards run side by side in other VMs count from the same number.
+    root = Path.join(System.tmp_dir!(), "mixtape-#{name}-#{System.pid()}-#{System.unique_integer([:positive])}")
     File.rm_rf!(root)
     Agent.update(Mixtape.Roots, &[root | &1])
     root

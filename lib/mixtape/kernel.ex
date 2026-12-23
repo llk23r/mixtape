@@ -150,6 +150,8 @@ defmodule Mixtape.Kernel do
     # After a crash, say what the files were brought back to: the lines of each log that
     # were past the last safe point and so were dropped (none, most of the time).
     st = if existing != [] and not File.exists?(clean), do: note(st, %{"ev" => "unclean_shutdown", "dropped" => Map.new(dropped)}), else: st
+    # Said at each start where it is not so: outside programs run without their walls.
+    st = with({:error, why} <- Mixtape.Exec.walls(), do: note(st, %{"ev" => "unwalled", "why" => why}), else: (_ -> st))
     Disk.rm(clean)
 
     for path <- existing, do: finish_wires(path, existing)
@@ -346,7 +348,7 @@ defmodule Mixtape.Kernel do
       not Gen.exists?(hash) ->
         {:reply, {:error, "no generation #{hash}"}, st}
 
-      problem = Mixtape.Exec.env_problem(limits["env"]) || Forget.problem(limits) ->
+      problem = Mixtape.Exec.problem(limits) || Forget.problem(limits) ->
         {:reply, {:error, problem}, st}
 
       # The journal may still hold lines of the Cell that had this name: end it first.
@@ -618,7 +620,7 @@ defmodule Mixtape.Kernel do
           end
 
         "limits" ->
-          if problem = Mixtape.Exec.env_problem(cmd["set"]["env"]) || Forget.problem(cmd["set"]) do
+          if problem = Mixtape.Exec.problem(cmd["set"]) || Forget.problem(cmd["set"]) do
             {:reply, {:error, problem}, st}
           else
             file = Path.join(dir(path), "limits")

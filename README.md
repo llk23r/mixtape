@@ -41,7 +41,7 @@ The logs you can follow: `events` (every Cell's events), `<cell>:steps`, `<cell>
 
 The same script adds `/ops/repair`. When a Cell that was just given a new program (within ten minutes) fails, stops, runs past its time limit or turns out not to be repeatable, it swaps the old program back, once. When the old program is back, it retries every step that failed since the swap, so no line is lost to the bad program.
 
-It acts through `/ops/ctl`, an outside program that passes commands to the door. Only a Cell wired to it can control anything: wiring is the capability. Every command it sends is in `cells/ops/ctl/out/reply.log` and in the repaired Cell's `ctl.log`, with who asked and why:
+It acts through `/ops/ctl`, an outside program that passes commands to the door, the one program spawned with `"door": true`. Only a Cell wired to it can control anything: wiring is the capability. Every command it sends is in `cells/ops/ctl/out/reply.log` and in the repaired Cell's `ctl.log`, with who asked and why:
 
 ```
 {"op":"exec","gen":"290f72f92ad04d70","by":"/ops/repair","why":"step_failed at step 6 under program 8cde550f, just after it was swapped in"}
@@ -110,6 +110,8 @@ end
 **Doing something later.** A program cannot read the clock. To act later, a Cell writes a line on a wire that has a delay, and the usual case is a wire to itself: `mx wire /shop/a later /shop/a wakes --delay 500`. The line comes back on `wakes` no earlier than 500 ms after the step that wrote it (1 ms late in the guard run), other inputs are read meanwhile, and a line already overdue when the system starts is read at once. To wait longer, send the line round again and count; `ctx.now` says how long it has been. A step that would overfill a wire to itself fails (`its wire to itself ... is full`), because nobody else could ever make room.
 
 An outside program is any script starting with `#!`. It is how a Cell touches the world. The request arrives as its first argument, as JSON; it prints its answer as JSON and exits 0. `MX_FILES` is a directory of its own and `MX_ID` names the request. Its Cell needs an output called `reply`, and every reply carries the request under `re`. A failure or a timeout comes back as a reply with an `error`.
+
+**Its wall.** An outside program can reach the world (the network, other apps, files elsewhere on the machine) but of the system only what is its own: it writes in `MX_FILES`, and reads that, kept files (`$MX_ROOT/kept/`) and its own script. The system's logs, programs, other Cells' files and the door are closed to it, so a program that goes wrong cannot rewrite the record or command the system. A program that must, like `/ops/ctl`, is spawned with `'{"door": true}'`: it may also read the system and talk to its door, and still writes none of it. The wall is macOS's `sandbox-exec`; where there is none (Linux, so far) programs run without it, and every start says so in `events.log` (`unwalled`).
 
 **Its settings.** What differs between two uses of one outside program (which app, which folder) is given by whoever spawns it, not written into the script: `mx spawn /um/eyes look.sh '{"env": {"APP": "com.example.notes"}}'`. It finds `APP` in its environment. `mx limits` or a changed layout changes it: the whole `env` is replaced and the program starts again. Names starting with `MX_` are refused. Settings are written in plain text in `limits` and `ctl.log`, so a password does not belong there.
 
@@ -231,7 +233,7 @@ cells/shop/totals/
   gen          the hash of its current program; the program itself is gen/<hash>.ex (or .cmd) under the root
   limits       time_ms: a step past this is killed; heap_mb; attempts: kills before a line is set aside (3);
                ckpt: steps between checkpoints (64); keep_mb: history to keep (all); check_first, check_every: the steps run twice (100, 100);
-               for an outside program, stay: keep it running; env: its settings
+               for an outside program, stay: keep it running; env: its settings; door: it may read the system and use its door
   wires        its inputs and outputs, and the log behind each
   steps.log    one line per step: n, the input it read, the program, us (time), red (work), outputs or err
   events.log   deaths, recoveries, failed steps, program swaps

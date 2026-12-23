@@ -37,7 +37,7 @@ defmodule Mixtape.Door do
   end
 
   # A Unix socket path is limited to about 100 bytes, and a root can be deeper.
-  defp socket_path(root) do
+  def socket_path(root) do
     direct = Path.join(root, "door.sock")
     if byte_size(direct) < 100, do: direct, else: Path.join(System.tmp_dir!(), "mixtape-#{:erlang.phash2(root)}.sock")
   end

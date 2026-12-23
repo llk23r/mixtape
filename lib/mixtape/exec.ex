@@ -8,9 +8,9 @@ defmodule Mixtape.Exec do
       the program prints its answer as JSON on standard output and exits 0
 
   The program also gets `MX_ID` (the request's id, stable if it is asked again),
-  `MX_TRACE`, `MX_CELL`, `MX_N`, `MX_ROOT` (the system's directory, so it can reach
-  the door), and `MX_FILES`, a directory of its own to put files in. It starts in
-  that directory.
+  `MX_TRACE`, `MX_CELL`, `MX_N`, `MX_ROOT` (the system's directory: of it, the
+  program may read only `kept/`, see `walls/0`), and `MX_FILES`, a directory of its
+  own to put files in. It starts in that directory.
 
   An outside program always answers. Whatever happens out there comes back as a
   line on the Cell's `reply` wire, and every reply carries its request under `re`:
@@ -55,9 +55,9 @@ defmodule Mixtape.Exec do
   # can end that process if the Cell dies first.
   @os_pid 9
 
-  # The program's own shell writes down its pid, then becomes the program.
-  @once ~S(echo $$ >"$4"; exec "$1" "$2" 2>"$3")
-  @stay ~S(echo $$ >"$3"; exec "$1" 2>>"$2")
+  # The program's own shell writes down its pid, then becomes the program, behind its wall.
+  @once ~S(echo $$ >"$2"; e=$1; shift 2; exec "$@" 2>"$e")
+  @stay ~S(echo $$ >"$2"; e=$1; shift 2; exec "$@" 2>>"$e")
 
   # $1 is the process group, $2 the root. Linux is read through /proc, because a small
   # server often has no `ps`.
@@ -95,7 +95,7 @@ defmodule Mixtape.Exec do
 
     # `exec` makes the program take the shell's place, so the pid we hold is the program's.
     running = Path.join(dir, "running")
-    args = ["-c", @once, "sh", file, JSON.encode!(body), err, running]
+    args = ["-c", @once, "sh", err, running] ++ wall(file, files, limits) ++ [file, JSON.encode!(body)]
     port = Port.open({:spawn_executable, "/bin/sh"}, [:binary, :exit_status, :hide, args: args, env: env, cd: files])
 
     os_pid =
@@ -181,7 +181,7 @@ defmodule Mixtape.Exec do
     err = Path.join(dir, "stderr")
     File.write!(err, "")
     env = env(limits, MX_CELL: path, MX_FILES: files, MX_ROOT: root())
-    port = Port.open({:spawn_executable, "/bin/sh"}, [:binary, :exit_status, :hide, args: ["-c", @stay, "sh", file, err, Path.join(dir, "running")], env: env, cd: files])
+    port = Port.open({:spawn_executable, "/bin/sh"}, [:binary, :exit_status, :hide, args: ["-c", @stay, "sh", err, Path.join(dir, "running")] ++ wall(file, files, limits) ++ [file], env: env, cd: files])
 
     os_pid =
       case Port.info(port, :os_pid) do
@@ -192,6 +192,76 @@ defmodule Mixtape.Exec do
     :atomics.put(slots, @os_pid, os_pid)
     Process.put(:mx_stay, {port, os_pid, file})
     {port, os_pid}
+  end
+
+  # ------------------------------------------------------------------- the wall
+
+  @sandbox "/usr/bin/sandbox-exec"
+
+  @doc """
+  Can outside programs be walled in here? Asked once, at start: `:ok`, or why not.
+  A program behind its wall writes only its own `files/`, reads only those, kept files
+  and its own text, and touches nothing else of the system: not its logs, its programs,
+  its door. The rest of the machine and the network are the world it is for. With the
+  limit `"door": true` it may also read the system and talk to its door, as an operator
+  does, and still write nothing of it.
+  """
+  def walls do
+    why =
+      cond do
+        not File.exists?(@sandbox) -> "this system has no #{@sandbox} (only macOS is walled so far)"
+        match?({_, 0}, System.cmd(@sandbox, ["-p", "(version 1)(allow default)", "/usr/bin/true"], stderr_to_stdout: true)) -> nil
+        true -> "#{@sandbox} does not work here (inside another sandbox?)"
+      end
+
+    :persistent_term.put(:mx_walls, why == nil)
+    if why, do: {:error, why}, else: :ok
+  end
+
+  defp wall(file, files, limits) do
+    if :persistent_term.get(:mx_walls, false) do
+      root = real(root())
+      q = fn path -> ~s(") <> String.replace(String.replace(path, "\\", "\\\\"), ~s("), ~s(\\")) <> ~s(") end
+      door = real(Mixtape.Door.socket_path(root()))
+
+      own =
+        if limits["door"] == true,
+          do: "(allow file-read* (subpath #{q.(root)}))",
+          else: "(deny network-outbound (remote unix-socket (path-literal #{q.(door)})))"
+
+      profile = """
+      (version 1)
+      (allow default)
+      (deny file-read* file-write* (subpath #{q.(root)}))
+      (allow file-read* (subpath #{q.(Path.join(root, "kept"))}) (literal #{q.(real(file))}))
+      (allow file-read* file-write* (subpath #{q.(real(files))}))
+      #{own}
+      """
+
+      [@sandbox, "-p", profile]
+    else
+      []
+    end
+  end
+
+  # The path with every link followed, as the sandbox sees it (/tmp is /private/tmp on macOS).
+  defp real(path) do
+    path
+    |> Path.expand()
+    |> Path.split()
+    |> Enum.reduce("/", fn part, at ->
+      next = Path.join(at, part)
+
+      case File.read_link(next) do
+        {:ok, to} -> real(Path.expand(to, at))
+        _ -> next
+      end
+    end)
+  end
+
+  @doc "What is wrong with the limits a parent wants an outside program to have, or nil."
+  def problem(limits) do
+    env_problem(limits["env"]) || if(Map.has_key?(limits, "door") and not is_boolean(limits["door"]), do: "door is true or false")
   end
 
   # What its parent gave it (the limit `env`), then what the kernel tells every program.

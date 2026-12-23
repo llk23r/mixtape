@@ -71,6 +71,67 @@ defmodule Mixtape.WallTest do
     assert List.last(lines(root, out))["body"] == %{"sum" => 6, "n" => 3}
   end
 
+  # Tries everything and says what worked. The system's files are reached through MX_ROOT.
+  @probe ~S'''
+  #!/bin/sh
+  r="$MX_ROOT"
+  try() { if eval "$2" >/dev/null 2>&1; then printf '"%s":true,' "$1"; else printf '"%s":false,' "$1"; fi; }
+  printf '{'
+  try own_write 'echo x > "$MX_FILES/mine" && cat "$MX_FILES/mine"'
+  try kept_read 'cat "$r"/kept/*'
+  try log_read 'cat "$r/events.log"'
+  try log_write 'echo x >> "$r/events.log"'
+  try other_write 'echo x > "$r/cells/w/other/files/theirs"'
+  try program_write 'echo x >> "$r"/gen/*.ex'
+  try kept_remove 'rm "$r"/kept/*'
+  try door 'printf "{\"op\":\"n\",\"cell\":\"/w/other\"}\n" | nc -U "$DOOR" | grep -q ok'
+  try world 'echo x > "$WORLD/out" && cat "$WORLD/out"'
+  printf '"done":true}'
+  '''
+
+  test "an outside program reaches its own files, kept files and the world, and nothing else of the system" do
+    if Mixtape.Exec.walls() != :ok, do: flunk("no walls on this machine: #{inspect(Mixtape.Exec.walls())}")
+    # Deep enough that its door is not inside it (a Unix socket's path is short): the
+    # wall must close the door itself, not only the directory.
+    root = fresh_root("wall-out-" <> String.duplicate("d", 90))
+    world = fresh_root("wall-world")
+    File.mkdir_p!(world)
+    {:ok, _} = Mixtape.boot(root)
+    wait_until("the door", 5_000, fn -> File.exists?(Path.join(root, "door")) end)
+    refute String.starts_with?(File.read!(Path.join(root, "door")), root)
+    {:ok, g} = Mixtape.gen(step("{s, []}"))
+    :ok = Mixtape.spawn("/w/other", g)
+    File.mkdir_p!(Path.join([root, "cells/w/other/files"]))
+    File.mkdir_p!(Path.join(root, "kept"))
+    File.write!(Path.join(root, "kept/abc"), "kept bytes")
+    {:ok, probe} = Mixtape.gen(@probe)
+    before = File.read!(Path.join(root, "events.log"))
+
+    ask = fn cell, limits ->
+      # The probe is told where the door is: what it must not reach, it may still know.
+      door = root |> Path.join("door") |> File.read!() |> String.trim()
+      :ok = Mixtape.spawn(cell, probe, Map.put(limits, "env", %{"WORLD" => world, "DOOR" => door}))
+      :ok = Mixtape.inlet(cell, "in")
+      {:ok, reply} = Mixtape.tap(cell, "reply")
+      {:ok, _} = Mixtape.send(cell, "in", %{})
+      wait_until("the probe's answer", 10_000, fn -> Mixtape.sync() == :ok and lines(root, reply) != [] end)
+      hd(lines(root, reply))["body"]
+    end
+
+    got = ask.("/w/probe", %{})
+    assert got["done"], inspect(got)
+    assert %{"own_write" => true, "kept_read" => true, "world" => true} = got
+    assert %{"log_read" => false, "log_write" => false, "other_write" => false, "program_write" => false, "kept_remove" => false, "door" => false} = got
+    assert File.read!(Path.join(root, "kept/abc")) == "kept bytes"
+    assert String.starts_with?(File.read!(Path.join(root, "events.log")), before)
+
+    # An operator's program: it may read the system and use the door, and still writes none of it.
+    got = ask.("/w/hand", %{"door" => true})
+    assert %{"own_write" => true, "log_read" => true, "door" => true} = got
+    assert %{"log_write" => false, "other_write" => false, "program_write" => false, "kept_remove" => false} = got
+    assert {:error, "door is true or false"} = Mixtape.spawn("/w/bad", probe, %{"door" => "yes"})
+  end
+
   test "a program stored before the wall, that it refuses, stops its own Cell and not the system" do
     root = fresh_root("wall-old")
     {:ok, _} = Mixtape.boot(root)
