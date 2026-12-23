@@ -335,6 +335,25 @@ defmodule Mixtape.KernelTest do
     assert %{"ok" => 1} = ask.(%{"op" => "n", "cell" => "/d/c"})
   end
 
+  test "callers who come to the door at the same moment all get in" do
+    root = fresh_root("door")
+    {:ok, _} = Mixtape.boot(root)
+    wait_until("the door", 2_000, fn -> File.exists?(Path.join(root, "door")) end)
+    sock = root |> Path.join("door") |> File.read!() |> String.trim()
+    {_, door, _, _} = List.keyfind(Supervisor.which_children(Mixtape.Sup), Mixtape.Door, 0)
+
+    # Held still, so that nobody is let in until all have come.
+    :erlang.suspend_process(door)
+    came = for _ <- 1..50, do: :gen_tcp.connect({:local, sock}, 0, [:binary, packet: :line, active: false])
+    :erlang.resume_process(door)
+    assert [] == for({:error, why} <- came, do: why)
+
+    for {:ok, caller} <- came do
+      :ok = :gen_tcp.send(caller, ~s({"op":"n","cell":"/nobody"}\n))
+      assert {:ok, ~s({"error") <> _} = :gen_tcp.recv(caller, 0, patience(5_000))
+    end
+  end
+
   # An outside program: any executable script. It gets the request as its first argument.
   @tool ~S'''
   #!/bin/sh

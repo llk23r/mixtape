@@ -134,7 +134,7 @@ cells/shop/totals/
 
 ## Known gaps
 
-- **A power cut is guarded by a model of a disk, not by pulling plugs.** The model takes back, tears or zeroes whatever was not synced. A disk that lies about a sync is beyond it. On macOS a sync is the system's `fsync`, which leaves the data in the drive's own cache; on Linux it reaches the drive.
+- **A power cut is guarded by a model of a disk, not by pulling plugs.** The model takes back, tears or zeroes whatever was not synced. A disk that lies about a sync is beyond it. On macOS a sync is a barrier (`F_BARRIERFSYNC`, what Erlang's `file:sync` asks for): the drive keeps the order, so a power cut never leaves a line without the ones before it, but the last moment can still be in the drive's own cache and be lost. On Linux a sync reaches the drive.
 - **A line accepted in the last flush (about 20 ms) can be lost in a crash.** `mx send` waits until its line is safe; a client of the door passes `"sync": true`, or sends `sync` after a batch.
 - **After a crash, recovery may start further back than it needs to.** Three checkpoints are kept; if the disk is more than three behind, recovery starts from an older one. Still exact, only slower.
 - **Repeatability is checked, not proven.** Steps are run twice now and then, and recovery compares each line it rewrites, so a program that reads the clock or draws random numbers is caught at its first steps, unless the two runs happen to agree. A result that depends on something only a new VM changes (the order of a map with atom keys can, P9) shows at the next recovery.
