@@ -102,6 +102,8 @@ The real app is **ujl-manager** (not public yet), which keeps a product's journe
 
 `bin/guards` runs every guard under a time and memory limit (about a minute). Each guard ships with a mutant that makes it fail; when you add a guard, check that it can fail.
 
+Guards are short and exact. A soak is long and rough, and finds what they miss: `soak/copy.exs SECS SEED` runs a real system under load with its copy kept over a bad link (`soak/badlink.py`: delays, stalls past the copy's patience, drops), then kills the machine, takes the copy over and checks that every promised line and every outside request is there and every state is exact. Run it after touching the copy, the journal or the door. A soak's own counting is code too: two false alarms came from it, so when it says something is lost, compare the two disks before believing it.
+
 ## What is not a primitive
 
 `top`, `why`, replay, `try`, shadow, bisect, alerts, rollback, supervision, applying a layout (`mx apply`: it reads the files, works out which ordinary commands would make the system match a layout file, and runs them). Alerts and self-repair are built this way: `examples/ops/health.ex` is an ordinary Cell that follows the system's events and other Cells' steps; `examples/ops/repair.ex` follows the same events and acts through `examples/ops/ctl.sh`, an outside program that uses the door. Neither needed a line of kernel code beyond letting a Cell follow a log. Each is an arrangement: a fold over logs, or a Cell wired to another Cell's logs. If one of them needs new kernel machinery, the primitives are wrong. Fix the primitives.
