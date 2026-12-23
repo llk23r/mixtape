@@ -13,7 +13,7 @@ defmodule Mixtape.EdgeTest do
   import Mixtape.Case
   alias Mixtape.Disk
 
-  @moduletag timeout: 60_000
+  @moduletag timeout: 60_000 * Mixtape.Case.slow()
   setup do
     on_exit(fn ->
       Disk.alone()
@@ -89,7 +89,7 @@ defmodule Mixtape.EdgeTest do
     door = root |> Path.join("door") |> File.read!() |> String.trim()
     {:ok, sock} = :gen_tcp.connect({:local, door}, 0, [:binary, packet: :line, active: false])
     :ok = :gen_tcp.send(sock, ~s({"op":"send","to":"/e/pays","in":"ask","body":1,"sync":true}\n))
-    {:ok, said} = :gen_tcp.recv(sock, 0, 5_000)
+    {:ok, said} = :gen_tcp.recv(sock, 0, patience(5_000))
     assert %{"error" => why} = JSON.decode!(said)
     assert why =~ "is taken, but it is not safe yet" and why =~ "/ask:1"
     Process.sleep(300)

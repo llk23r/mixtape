@@ -10,7 +10,7 @@ defmodule Mixtape.WallTest do
   use ExUnit.Case, async: false
   import Mixtape.Case
 
-  @moduletag timeout: 60_000
+  @moduletag timeout: 60_000 * Mixtape.Case.slow()
   setup do
     on_exit(fn -> if Process.whereis(Mixtape.Sup), do: Supervisor.stop(Mixtape.Sup) end)
   end
@@ -132,29 +132,50 @@ defmodule Mixtape.WallTest do
     assert {:error, "door is true or false"} = Mixtape.spawn("/w/bad", probe, %{"door" => "yes"})
   end
 
-  test "a program stored before the wall, that it refuses, stops its own Cell and not the system" do
+  test "a program stored before the wall, that it refuses, stops its own Cell and not the system; the Cell comes back" do
     root = fresh_root("wall-old")
     {:ok, _} = Mixtape.boot(root)
     {:ok, g} = Mixtape.gen(step("{s, []}"))
-    :ok = Mixtape.spawn("/w/old", g)
     {:ok, fine} = Mixtape.gen(step("{s + 1, []}"))
-    :ok = Mixtape.spawn("/w/fine", fine)
-    :ok = Mixtape.inlet("/w/fine", "in")
+
+    for cell <- ~w(/w/old /w/new /w/fine) do
+      :ok = Mixtape.spawn(cell, if(cell == "/w/fine", do: fine, else: g))
+      :ok = Mixtape.inlet(cell, "in")
+    end
+
     Mixtape.halt()
 
     # The same name, now holding what an older system would have taken.
+    bad = File.read!(Path.join([root, "gen", g <> ".ex"]))
     File.write!(Path.join([root, "gen", g <> ".ex"]), step("{:erlang.halt(), []}"))
     :code.purge(Mixtape.Gen.module(g))
     :code.delete(Mixtape.Gen.module(g))
     {:ok, _} = Mixtape.boot(root)
-    Process.sleep(500)
+    broken = fn cell -> Enum.any?(lines(root, "events.log"), &(&1["cell"] == cell and &1["ev"] == "broken")) end
+    wait_until("both to be given up on", 10_000, fn -> Mixtape.sync() == :ok and broken.("/w/old") and broken.("/w/new") end)
     assert Process.whereis(Mixtape.Kernel), "the system is up"
-    assert Mixtape.sync() == :ok
-    {:ok, _} = Mixtape.send("/w/fine", "in", %{})
-    wait_until("the other Cell to step", 5_000, fn -> Mixtape.n("/w/fine") == 1 end)
-    Mixtape.sync()
     old = for e <- lines(root, "events.log"), e["cell"] == "/w/old", do: e
     assert Enum.any?(old, &(&1["ev"] == "died" and &1["why"] =~ "may only compute")), "it says why"
-    wait_until("it to be given up on", 5_000, fn -> Mixtape.sync() == :ok and Enum.any?(lines(root, "events.log"), &(&1["cell"] == "/w/old" and &1["ev"] == "broken")) end)
+    {:ok, _} = Mixtape.send("/w/fine", "in", %{})
+    wait_until("the other Cell to step", 5_000, fn -> Mixtape.n("/w/fine") == 1 end)
+
+    # It rests longer each time: after three more tries its next is 8 s away.
+    tries = fn cell -> lines(root, "events.log") |> Enum.filter(&(&1["cell"] == cell)) |> Enum.drop_while(&(&1["ev"] != "broken")) |> Enum.count(&(&1["ev"] == "died")) end
+    wait_until("three more tries", 15_000, fn -> Mixtape.sync() == :ok and tries.("/w/new") >= 3 end)
+
+    # Given a program it can run, a Cell that rests starts at once, not at its next try,
+    # which is 8 s after its last death. (Measured on the clock: the patience a busy
+    # machine gets must not let the next try pass for the start.)
+    last = lines(root, "events.log") |> Enum.filter(&(&1["cell"] == "/w/new" and &1["ev"] == "died")) |> List.last()
+    :ok = Mixtape.ctl("/w/new", %{"op" => "exec", "gen" => fine})
+    {:ok, _} = Mixtape.send("/w/new", "in", %{})
+    wait_until("the Cell given a new program to step", 3_000, fn -> Mixtape.n("/w/new") == 1 end)
+    assert System.system_time(:millisecond) < last["at"] + 8_000, "it started only at its next try"
+    assert Mixtape.n("/w/old") == 0
+
+    # And what was wrong passing (here, its program as it was), it comes back by itself.
+    File.write!(Path.join([root, "gen", g <> ".ex"]), bad)
+    {:ok, _} = Mixtape.send("/w/old", "in", %{})
+    wait_until("the resting Cell to come back by itself", 10_000, fn -> Mixtape.n("/w/old") == 1 end)
   end
 end

@@ -14,7 +14,7 @@ defmodule Mixtape.PowerTest do
   alias Mixtape.PowerCut
   alias Mixtape.{Disk, Forget, Tools}
 
-  @moduletag timeout: 120_000
+  @moduletag timeout: 120_000 * Mixtape.Case.slow()
   setup do
     on_exit(fn ->
       Disk.alone()

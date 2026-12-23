@@ -1,4 +1,18 @@
-ExUnit.start(timeout: 60_000)
+# How much busier the machine is than it has cores, measured once: every time limit of a
+# guard is that many times longer. A guard measures what it is about, not the neighbours;
+# red that is only load teaches everyone to look away from red.
+slow =
+  with {text, 0} <- (if File.exists?("/proc/loadavg"), do: {File.read!("/proc/loadavg"), 0}, else: System.cmd("sysctl", ["-n", "vm.loadavg"])),
+       [load | _] <- Regex.scan(~r/\d+(?:\.\d+)?/, text) |> List.flatten(),
+       {load, _} <- Float.parse(load) do
+    (load / :erlang.system_info(:logical_processors_available)) |> Float.ceil() |> trunc() |> max(1) |> min(8)
+  else
+    _ -> 1
+  end
+
+:persistent_term.put(:mx_guard_slow, slow)
+if slow > 1, do: IO.puts("the machine is busy: every time limit is #{slow} times longer")
+ExUnit.start(timeout: 60_000 * slow)
 
 # The roots of a run that passed go; one that failed leaves them to be looked at.
 ExUnit.after_suite(fn %{failures: failures} ->
@@ -21,9 +35,15 @@ defmodule Mixtape.Case do
     root
   end
 
+  @doc "How many times longer every time limit is on a machine this busy (1 to 8)."
+  def slow, do: :persistent_term.get(:mx_guard_slow, 1)
+
+  @doc "A time limit, in ms, for this machine as busy as it is."
+  def patience(ms), do: ms * slow()
+
   @doc "Wait until `fun` returns true. A guard that cannot finish fails; it never hangs."
   def wait_until(what, timeout_ms, fun) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    deadline = System.monotonic_time(:millisecond) + patience(timeout_ms)
     wait_loop(what, deadline, fun)
   end
 

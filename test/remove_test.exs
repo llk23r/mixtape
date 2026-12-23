@@ -7,7 +7,7 @@ defmodule Mixtape.RemoveTest do
   import Mixtape.Case
   alias Mixtape.{Disk, PowerCut, Tools}
 
-  @moduletag timeout: 120_000
+  @moduletag timeout: 120_000 * Mixtape.Case.slow()
   setup do
     on_exit(fn ->
       Disk.alone()

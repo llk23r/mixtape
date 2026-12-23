@@ -6,7 +6,7 @@ defmodule Mixtape.ServerTest do
   use ExUnit.Case, async: false
   import Mixtape.Case
 
-  @moduletag timeout: 60_000
+  @moduletag timeout: 60_000 * Mixtape.Case.slow()
 
   defp mx(root, args) do
     {out, code} = System.cmd(Path.expand("bin/mx"), args, env: [{"MX_ROOT", root}], stderr_to_stdout: true)
@@ -52,7 +52,7 @@ defmodule Mixtape.ServerTest do
 
     for n <- 1..200 do
       :ok = :gen_tcp.send(sock, JSON.encode!(%{"op" => "send", "to" => "/s/sum", "in" => "in", "body" => %{"n" => n}}) <> "\n")
-      {:ok, _} = :gen_tcp.recv(sock, 0, 5_000)
+      {:ok, _} = :gen_tcp.recv(sock, 0, patience(5_000))
     end
 
     System.cmd("kill", ["-TERM", "#{elem(one, 1)}"])

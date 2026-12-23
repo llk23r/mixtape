@@ -10,7 +10,7 @@ defmodule Mixtape.ForgetPlugTest do
   import Mixtape.Case
   alias Mixtape.{Segments, Tools}
 
-  @moduletag timeout: 120_000
+  @moduletag timeout: 120_000 * Mixtape.Case.slow()
   @kills 12
 
   @chain ~S'''
@@ -40,7 +40,7 @@ defmodule Mixtape.ForgetPlugTest do
 
     Enum.reduce_while(Stream.chunk_every(i..last//1, 100), :ok, fn batch, _ ->
       data = for i <- batch, do: [JSON.encode!(%{"op" => "send", "to" => "/p/chain", "in" => "in", "body" => %{"i" => i, "pad" => pad}}), ?\n]
-      answers = if :gen_tcp.send(sock, data) == :ok, do: for(_ <- batch, do: :gen_tcp.recv(sock, 0, 10_000)), else: [:dead]
+      answers = if :gen_tcp.send(sock, data) == :ok, do: for(_ <- batch, do: :gen_tcp.recv(sock, 0, patience(10_000))), else: [:dead]
       # As fast as the Cells can take it: a deep backlog would only make this slow.
       Process.sleep(12)
       if Enum.all?(answers, good?), do: {:cont, :ok}, else: {:halt, Enum.find(answers, &(not good?.(&1)))}

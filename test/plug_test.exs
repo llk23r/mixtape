@@ -19,7 +19,7 @@ defmodule Mixtape.PlugTest do
   use ExUnit.Case, async: false
   import Mixtape.Case
 
-  @moduletag timeout: 300_000
+  @moduletag timeout: 300_000 * Mixtape.Case.slow()
 
   @worker ~S'''
   def init, do: 0
@@ -103,7 +103,7 @@ defmodule Mixtape.PlugTest do
   end
 
   defp recv!(sock) do
-    case :gen_tcp.recv(sock, 0, 10_000) do
+    case :gen_tcp.recv(sock, 0, patience(10_000)) do
       {:ok, line} -> JSON.decode!(line)
       {:error, _} -> throw(:dead)
     end

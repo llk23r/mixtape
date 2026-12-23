@@ -19,7 +19,7 @@ def init, do: %{"deaths" => %{}, "cost" => %{}, "said" => %{}}
 def step(state, %{"cell" => cell}, %{wire: "events", cell: me}) when cell == me, do: {state, []}
 
 def step(state, %{"ev" => "broken", "cell" => cell} = e, %{wire: "events"}) do
-  say(state, {cell, "broken"}, cell, "broken", "#{cell} has stopped: it #{e["why"]}.", "mx events #{cell}")
+  say(state, {cell, "broken"}, cell, "broken", "#{cell} keeps dying: it #{e["why"]}.", "mx events #{cell}")
 end
 
 def step(state, %{"ev" => "step_failed", "cell" => cell} = e, %{wire: "events"}) do

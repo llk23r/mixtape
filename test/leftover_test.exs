@@ -11,7 +11,7 @@ defmodule Mixtape.LeftoverTest do
   use ExUnit.Case, async: false
   import Mixtape.Case
 
-  @moduletag timeout: 60_000
+  @moduletag timeout: 60_000 * Mixtape.Case.slow()
 
   # Each says its pid and its child's in a file, then waits far longer than the test.
   @once ~S"""

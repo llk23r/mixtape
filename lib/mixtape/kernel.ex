@@ -37,8 +37,11 @@ defmodule Mixtape.Kernel do
   @os_pid 9
 
   # A Cell that dies this many times in a row, without once finishing a step or
-  # running out of work in between, is left dead.
+  # running out of work in between, rests, and is tried again after 1 s, then 2, 4...
+  # up to a minute, for as long as it takes. What passes (load, a full disk, a service
+  # away) heals by itself; a program that always dies costs one start a minute.
   @storm 50
+  @rest_max 60_000
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -322,10 +325,11 @@ defmodule Mixtape.Kernel do
   defp exists?(path), do: :ets.member(:mx_cells, path)
   defp pid_of(path), do: :ets.lookup_element(:mx_cells, path, 2)
 
+  # A Cell that is resting starts at once: what it is given now may be what it lacked.
   defp reload(path) do
     case pid_of(path) do
       pid when is_pid(pid) -> send(pid, :reload)
-      _ -> :ok
+      _ -> send(Process.whereis(__MODULE__), {:again, path})
     end
   end
 
@@ -816,11 +820,26 @@ defmodule Mixtape.Kernel do
 
           deaths > @storm ->
             :ets.update_element(:mx_cells, path, [{2, nil}, {4, :broken}])
-            {:noreply, cell_event(path, %{"ev" => "broken", "n" => n, "why" => "died #{deaths} times in a row without finishing a step or going idle"}, st)}
+            rest = min(1000 * Integer.pow(2, min(deaths - @storm - 1, 16)), @rest_max)
+            :erlang.send_after(rest, self(), {:again, path})
+            # Said once, when it begins to rest: what follows is its deaths, as before.
+            if deaths == @storm + 1,
+              do: {:noreply, cell_event(path, %{"ev" => "broken", "n" => n, "why" => "died #{deaths - 1} times in a row without finishing a step or going idle; tried again in 1 s, then less and less often, at least once a minute"}, st)},
+              else: {:noreply, st}
 
           true ->
             {:noreply, start_cell(path, st)}
         end
+    end
+  end
+
+  # A Cell that rested is tried again, unless something else started it meanwhile.
+  def handle_info({:again, path}, st) do
+    if not st.halting and exists?(path) and match?([{_, nil, _, :broken}], :ets.lookup(:mx_cells, path)) do
+      :ets.update_element(:mx_cells, path, {4, :running})
+      {:noreply, start_cell(path, st)}
+    else
+      {:noreply, st}
     end
   end
 

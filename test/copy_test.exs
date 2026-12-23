@@ -8,7 +8,7 @@ defmodule Mixtape.CopyTest do
   import Mixtape.Case
   alias Mixtape.{Copy, Forget, Tools}
 
-  @moduletag timeout: 120_000
+  @moduletag timeout: 120_000 * Mixtape.Case.slow()
   setup do
     on_exit(fn -> if Process.whereis(Mixtape.Sup), do: Supervisor.stop(Mixtape.Sup) end)
   end
@@ -95,7 +95,8 @@ defmodule Mixtape.CopyTest do
   test "file for file the same, begun and begun again in the middle of everything" do
     root = fresh_root("copy")
     to = Path.join(fresh_root("copy-there"), "shop")
-    {:ok, _} = Mixtape.boot(root, flush_ms: 3, forget_ms: 20, anchor_ms: 20, kept_ms: 50, copy_again_ms: 50)
+    # A copy that does not answer in time is begun again; on a busy machine it gets longer.
+    {:ok, _} = Mixtape.boot(root, flush_ms: 3, forget_ms: 20, anchor_ms: 20, kept_ms: 50, copy_again_ms: 50, copy_ms: patience(10_000))
     system()
     feed(1, 1500)
     me = self()
@@ -124,8 +125,9 @@ defmodule Mixtape.CopyTest do
     differ = for k <- Map.keys(Map.merge(a, b)), k != "journal", a[k] != b[k], do: k
     assert differ == [], "not the same there: #{inspect(differ)}"
     assert map_size(a) > 40
-    lost = Enum.count(Tools.lines(root, "events.log"), &(&1["ev"] == "copy_lost"))
-    assert lost == 1, "it was cut once, and began again #{lost} times: something sent could not be done there"
+    whys = for %{"ev" => "copy_lost"} = e <- Tools.lines(root, "events.log"), do: e["why"]
+    lost = length(whys)
+    assert lost == 1, "it was cut once, and began again #{lost} times: #{inspect(whys)}"
     IO.puts("\n    copy guard: #{map_size(a)} files the same, byte for byte, after the way there was cut #{lost} time(s)")
   end
 
@@ -147,7 +149,7 @@ defmodule Mixtape.CopyTest do
         {:ok, sock} = :gen_tcp.connect({:local, root |> Path.join("door") |> File.read!() |> String.trim()}, 0, [:binary, packet: :line, active: false])
 
         ask = fn m ->
-          with :ok <- :gen_tcp.send(sock, JSON.encode!(m) <> "\n"), {:ok, said} <- :gen_tcp.recv(sock, 0, 20_000), do: JSON.decode!(said), else: (_ -> :gone)
+          with :ok <- :gen_tcp.send(sock, JSON.encode!(m) <> "\n"), {:ok, said} <- :gen_tcp.recv(sock, 0, patience(20_000)), do: JSON.decode!(said), else: (_ -> :gone)
         end
 
         for {cell, source} <- [{"/w/chain", @chain}, {"/w/sink", @sink}] do
@@ -159,7 +161,7 @@ defmodule Mixtape.CopyTest do
         %{"ok" => true} = ask.(%{op: "wire", from: "/w/chain", out: "out", to: "/w/sink", in: "in", cap: 64})
         %{"ok" => true} = ask.(%{op: "copy", to: receive_at(to)})
         wait_until("the copy to be whole", 30_000, fn -> match?(%{"ok" => %{"live" => true}}, ask.(%{op: "copy"})) end)
-        spawn(fn -> Process.sleep(200 + 350 * round + Enum.random(0..60)); System.cmd("kill", ["-9", "#{vm}"]) end)
+        spawn(fn -> Process.sleep(patience(200 + 350 * round + Enum.random(0..60))); System.cmd("kill", ["-9", "#{vm}"]) end)
 
         # What it was told is safe, until it says no more.
         feed = fn feed, i, promised ->

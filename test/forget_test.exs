@@ -7,7 +7,7 @@ defmodule Mixtape.ForgetTest do
   import Mixtape.Case
   alias Mixtape.{Forget, Segments, Tools}
 
-  @moduletag timeout: 120_000
+  @moduletag timeout: 120_000 * Mixtape.Case.slow()
   setup do: on_exit(fn -> if Process.whereis(Mixtape.Sup), do: Supervisor.stop(Mixtape.Sup) end)
 
   # Its state depends on every line it ever took, in order: one lost, repeated or

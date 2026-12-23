@@ -102,6 +102,8 @@ The real app is **ujl-manager** (not public yet), which keeps a product's journe
 
 `bin/guards` runs every guard under a time and memory limit (about a minute). Each guard ships with a mutant that makes it fail; when you add a guard, check that it can fail.
 
+A guard measures what it is about, not the neighbours: every time limit is multiplied by how much busier the machine is than it has cores, measured at the start (1 to 8, printed when above 1). A limit that tells two behaviours apart by time scales both sides, or compares clocks, so the allowance never lets one pass for the other.
+
 Guards are short and exact. A soak is long and rough, and finds what they miss: `soak/copy.exs SECS SEED` runs a real system under load with its copy kept over a bad link (`soak/badlink.py`: delays, stalls past the copy's patience, drops), then kills the machine, takes the copy over and checks that every promised line and every outside request is there and every state is exact. Run it after touching the copy, the journal or the door. A soak's own counting is code too: two false alarms came from it, so when it says something is lost, compare the two disks before believing it.
 
 ## What is not a primitive

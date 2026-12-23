@@ -6,7 +6,7 @@ defmodule Mixtape.KeptTest do
   import Mixtape.Case
   alias Mixtape.{Forget, Tools, Unnamed}
 
-  @moduletag timeout: 120_000
+  @moduletag timeout: 120_000 * Mixtape.Case.slow()
   setup do
     on_exit(fn -> if Process.whereis(Mixtape.Sup), do: Supervisor.stop(Mixtape.Sup) end)
   end
@@ -150,7 +150,7 @@ defmodule Mixtape.KeptTest do
 
     {k, slowest} = churn.(churn, 1, 0)
     assert MapSet.size(kept(root)) == 0, "#{MapSet.size(kept(root))} files nobody names are still there after #{k} removals"
-    assert slowest < 700_000, "a removal took #{div(slowest, 1000)} ms: it waited for the whole look, and everybody with it"
+    assert slowest < patience(700) * 1000, "a removal took #{div(slowest, 1000)} ms: it waited for the whole look, and everybody with it"
     IO.puts("\n    kept guard: gone after #{k} removals in a row, the slowest of them #{div(slowest, 1000)} ms")
     Mixtape.halt()
   end

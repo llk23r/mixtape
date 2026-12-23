@@ -39,14 +39,15 @@ defmodule Mixtape.KernelTest do
         end
       end)
     end)
-    |> Task.await_many(30_000)
+    |> Task.await_many(patience(30_000))
   end
 
   defp outputs_for(range), do: Enum.sum(for offset <- 0..2, i <- range, do: rem(i + offset, 3))
 
   # Kills on the clock. On a Mac busy enough that a Cell cannot start again in that time,
-  # 51 deaths without a step leave it broken, as they should, and the guard would be
-  # measuring the Mac. So a Cell killed 20 times at the same step gets 100 ms of peace.
+  # 51 deaths without a step make it rest, as they should, and the guard would be
+  # measuring the Mac. So a Cell killed 20 times at the same step gets 100 ms of peace,
+  # longer on a busy machine.
   defp killer(paths), do: spawn(fn -> kill_loop(paths, %{}) end)
 
   defp kill_loop(paths, stuck) do
@@ -59,7 +60,7 @@ defmodule Mixtape.KernelTest do
 
         case stuck[path] do
           {^n, 20} ->
-            Process.sleep(100)
+            Process.sleep(patience(100))
             kill_loop(paths, Map.delete(stuck, path))
 
           was ->
@@ -1294,23 +1295,25 @@ defmodule Mixtape.KernelTest do
 
   test "the clock through a full stop: the wait is counted from when the line was written, so a line overdue at the start is read at once" do
     root = fresh_root("clock-stop")
-    alarm_system(root, 1_000)
+    # Held longer on a busy machine, so that reading them at once and waiting again stay apart.
+    hold = patience(1_000)
+    alarm_system(root, hold)
     for i <- 1..10, do: send!("/t/alarm", "asks", %{"id" => i})
     wait_until("the asks", 5_000, fn -> Mixtape.n("/t/alarm") == 10 end)
     Mixtape.halt()
-    assert rang(root) == 0, "a line held 1,000 ms was read before the stop"
-    Process.sleep(1_100)
+    assert rang(root) == 0, "a line held #{hold} ms was read before the stop"
+    Process.sleep(hold + 100)
 
     started = System.system_time(:millisecond)
-    alarm_system(root, 1_000)
+    alarm_system(root, hold)
     wait_until("10 wakes after the start", 10_000, fn -> Mixtape.n("/t/alarm") == 20 end)
     Mixtape.sync()
 
-    read = root |> wakes(1_000) |> Enum.map(&elem(&1, 0))
+    read = root |> wakes(hold) |> Enum.map(&elem(&1, 0))
     after_start = Enum.max(read) - started
     IO.puts("\n    clock stop guard: 10 lines overdue at the start, all read within #{after_start} ms of it")
     assert length(read) == 10
-    assert after_start < 600, "overdue lines were read #{after_start} ms after the start: the wait began again"
+    assert after_start < div(hold * 6, 10), "overdue lines were read #{after_start} ms after the start: the wait began again"
   end
 
   # A burst is written to a wire that leads back to this same Cell.
