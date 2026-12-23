@@ -78,7 +78,6 @@ defmodule Mixtape.PowerTest do
     Disk.alone()
     ops = ops.()
     first = Enum.find_index(ops, &(elem(&1, 0) == :promise)) + 1
-    assert Enum.count(ops, &match?({:rename, _, _}, &1)) > 500
 
     # What the system writes, a copy and a backup have: a file left out of `ours?` by
     # mistake would be missing only on the day it is needed.
@@ -89,9 +88,13 @@ defmodule Mixtape.PowerTest do
     assert forgot > 5
 
     :rand.seed(:exsss, {1, 2, ExUnit.configuration()[:seed]})
-    # Moments all along the run, and as many right around a cut or a seal, where the most changes.
-    busy = for {op, i} <- Enum.with_index(ops, 1), i > first, match?({:rename, _, _}, op), {:rename, _, to} = op, not (Path.basename(to) =~ "state."), do: i
-    moments = for(_ <- 1..30, do: Enum.random(first..length(ops))) ++ for _ <- 1..50, do: min(Enum.random(busy) + Enum.random(-2..8), length(ops))
+    # Moments all along the run, and as many right around a cut or a seal, where the most
+    # changes, and around a save: how many of those there are is the Cell's to say.
+    renames = for {{:rename, _, to}, i} <- Enum.with_index(ops, 1), i > first, do: {Path.basename(to) =~ "state.", i}
+    {saves, busy} = Enum.split_with(renames, &elem(&1, 0))
+    assert length(saves) > 50 and length(busy) > 50
+    around = fn renames, count -> for _ <- 1..count, do: min(elem(Enum.random(renames), 1) + Enum.random(-2..8), length(ops)) end
+    moments = for(_ <- 1..30, do: Enum.random(first..length(ops))) ++ around.(busy, 50) ++ around.(saves, 30)
 
     lost =
       for at <- moments do
@@ -122,7 +125,7 @@ defmodule Mixtape.PowerTest do
         have - promised
       end
 
-    IO.puts("\n    power guard: #{length(moments)} power cuts over #{length(ops)} disk operations with #{forgot} forgettings, at most #{Enum.max(lost)} lines past the last promise were there too")
+    IO.puts("\n    power guard: #{length(moments)} power cuts over #{length(ops)} disk operations with #{length(saves)} saves and #{forgot} forgettings, at most #{Enum.max(lost)} lines past the last promise were there too")
   end
 
   test "waiting for a file that is gone says so, and does not make it again" do

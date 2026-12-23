@@ -30,7 +30,7 @@ defmodule Mixtape.Cell do
   @n Slots.cell(:n)
   @well Slots.cell(:well)
 
-  defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, ends: %{}, names: %{}, rr: 0, since: 0, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0, cks: [], anchor: nil, again: [], marks: [], sealed: nil, anchored: nil]
+  defstruct [:path, :dir, :slots, :gen, :mod, :state, :n, :ins, :outs, :pos, :steps, :limits, :redo, delays: %{}, ends: %{}, names: %{}, rr: 0, since: 0, saved: nil, fpos: %{}, ran: 0, flagged: nil, retry: [], retry_of: nil, redone: MapSet.new(), applied: 0, cks: [], anchor: nil, again: [], marks: [], sealed: nil, anchored: nil]
 
   @doc false
   def run(path) do
@@ -263,11 +263,12 @@ defmodule Mixtape.Cell do
         :wake -> loop(st)
         msg -> loop(handle(st, msg))
       after
-        # Nothing to read now, but a held line comes due: that is this Cell's alarm. Or
-        # its anchor is behind: a Cell with nothing to do must not hold its history for ever.
-        min(alarm(st), anchor_due(st)) ->
+        # Nothing to read now, but a held line comes due: that is this Cell's alarm. Or it
+        # has work to save, and has waited long enough. Or its anchor is behind: a Cell with
+        # nothing to do must not hold its history for ever.
+        st |> alarm() |> min(save_due(st)) |> min(anchor_due(st)) ->
           :atomics.put(st.slots, @awake, 1)
-          loop(drop_anchor(st))
+          loop(st |> checkpoint_if_due() |> drop_anchor())
       end
     end
   end
@@ -563,7 +564,19 @@ defmodule Mixtape.Cell do
     checkpoint_if_due(%{st | n: n, redo: nil, retry_of: nil, rr: rem(idx + 1, tuple_size(st.ins)), since: st.since + 1})
   end
 
-  defp checkpoint_if_due(st), do: if(st.since >= st.limits["ckpt"], do: checkpoint(st), else: st)
+  defp checkpoint_if_due(st), do: if(save_due(st) == 0, do: checkpoint(st), else: st)
+
+  # A checkpoint is worth what it saves: the steps a recovery need not run again. It costs
+  # what the state is big, whatever was done since the last one. So one is written once the
+  # time since the last is @worth times what that one took: saving never takes more than
+  # about a tenth of a Cell's time, and a recovery never runs again more than @worth times
+  # what a checkpoint takes. A state that is small is saved every `ckpt` steps.
+  @worth 10
+
+  # How many ms until a checkpoint is due: 0 is now, and an atom is not while nothing happens.
+  defp save_due(%{since: since, limits: %{"ckpt" => least}}) when since < least, do: :infinity
+  defp save_due(%{saved: nil}), do: 0
+  defp save_due(%{saved: {at, took}}), do: max(ceil((at + @worth * took - System.monotonic_time(:microsecond)) / 1000), 0)
 
   # A failed step changes nothing: the program only computes, so there is nothing
   # to undo. The failure is recorded and the Cell moves on.
@@ -705,11 +718,15 @@ defmodule Mixtape.Cell do
     cur = Map.new(Tuple.to_list(st.ins), fn input -> {elem(input, 0), done(st, input)} end)
     ck = %{n: st.n, state: st.state, pos: st.pos, cur: cur, redone: st.redone, applied: st.applied}
 
-    case K.write_checkpoint(st.dir, ck) do
-      :ok -> checkpointed(st, ck)
-      # A checkpoint only saves time. The next step tries again.
-      {:error, _} -> st
-    end
+    from = System.monotonic_time(:microsecond)
+    done = K.write_checkpoint(st.dir, ck)
+    now = System.monotonic_time(:microsecond)
+    # What it took is the writing alone. Syncing an anchor, below, comes about once a second
+    # however few there are. A checkpoint only saves time: one that the disk refused, which
+    # takes no time at all, is tried again in a second.
+    took = if done == :ok, do: now - from, else: max(now - from, div(1_000_000, @worth))
+    st = %{st | saved: {now, took}}
+    if done == :ok, do: checkpointed(st, ck), else: st
   end
 
   defp checkpointed(st, ck) do

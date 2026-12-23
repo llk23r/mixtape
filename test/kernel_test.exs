@@ -335,6 +335,65 @@ defmodule Mixtape.KernelTest do
     assert %{"ok" => 1} = ask.(%{"op" => "n", "cell" => "/d/c"})
   end
 
+  # Its state is a few hundred kB, whatever a step does to it.
+  @heavy ~S'''
+  def init, do: {0, Map.new(1..20_000, &{&1, &1})}
+  def step({n, map}, _body, _ctx), do: {{n + 1, %{map | rem(n, 20_000) + 1 => n}}, []}
+  '''
+
+  test "saving costs a Cell a small part of its time, however big its state; one with nothing to do saves what it has" do
+    root = fresh_root("heavy")
+    {:ok, _} = Mixtape.boot(root)
+    :ok = Mixtape.spawn("/h/a", gen!(@heavy))
+    :ok = Mixtape.inlet("/h/a", "in", 100_000)
+    saves = :counters.new(1, [])
+    Mixtape.Disk.watch(fn op -> with({:rename, _, to} <- op, "state." <> _ <- Path.basename(to), do: :counters.add(saves, 1, 1)) end)
+    on_exit(fn -> Mixtape.Disk.alone() end)
+
+    # As many saves as every 64 steps would be 100.
+    for i <- 1..6400, do: send!("/h/a", "in", %{"i" => i})
+    wait_until("the steps", 30_000, fn -> Mixtape.n("/h/a") == 6400 end)
+    assert :counters.get(saves, 1) in 1..50
+
+    # Fewer than `ckpt` steps are left to run again, though no more lines come, every time.
+    # It also wakes to move its anchor, about once a second, and could save then: not here,
+    # where the anchor moves at once, before a save is due.
+    :persistent_term.put(:mx_anchor_ms, 1)
+    on_exit(fn -> :persistent_term.erase(:mx_anchor_ms) end)
+    dir = Path.join(root, "cells/h/a")
+
+    for burst <- 1..20, last = 6400 + burst * 150 do
+      for i <- 1..150, do: send!("/h/a", "in", %{"i" => i})
+      wait_until("it to save itself", 3_000, fn -> Enum.max(Mixtape.Kernel.checkpoints(dir)) > last - 64 end)
+    end
+
+    Mixtape.ctl("/h/a", %{"op" => "kill"})
+    assert %{n: 9400, state: {9400, map}} = Mixtape.peek("/h/a")
+    assert map[9400] == 9399
+    for %{"ev" => "recovered", "reran" => again} <- lines(root, "cells/h/a/events.log"), do: assert(again < 64)
+  end
+
+  test "a Cell that cannot save does not try all the time, and saves once it can" do
+    root = fresh_root("nosave")
+    {:ok, _} = Mixtape.boot(root)
+    :ok = Mixtape.spawn("/n/a", gen!(@heavy))
+    :ok = Mixtape.inlet("/n/a", "in")
+    tries = :counters.new(1, [])
+    state? = fn op -> Enum.any?(Tuple.to_list(op), &(is_binary(&1) and Path.basename(&1) =~ ~r/^state\.\d+\.tmp$/)) end
+    Mixtape.Disk.refuse(fn op -> if(state?.(op), do: (:counters.add(tries, 1, 1); {:error, :enospc})) end)
+    on_exit(fn -> Mixtape.Disk.alone() end)
+
+    for i <- 1..100, do: send!("/n/a", "in", %{"i" => i})
+    wait_until("the steps", 10_000, fn -> Mixtape.n("/n/a") == 100 end)
+    before = :counters.get(tries, 1)
+    assert before > 0
+    Process.sleep(1500)
+    assert :counters.get(tries, 1) - before in 1..3
+
+    Mixtape.Disk.alone()
+    wait_until("it to save itself", 5_000, fn -> Enum.max(Mixtape.Kernel.checkpoints(Path.join(root, "cells/n/a"))) == 100 end)
+  end
+
   test "callers who come to the door at the same moment all get in" do
     root = fresh_root("door")
     {:ok, _} = Mixtape.boot(root)

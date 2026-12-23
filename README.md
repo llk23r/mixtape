@@ -234,7 +234,7 @@ cells/shop/totals/
   gen          the hash of its current program; the program itself is gen/<hash>.ex (or .cmd) under the root
   limits       time_ms: a step past this is killed (30 s); heap_mb: a Cell holding more is killed (half of the machine's memory);
                attempts: kills before a line is set aside (3); null for any of these is no bound;
-               ckpt: steps between checkpoints (64); keep_mb: history to keep (all); check_first, check_every: the steps run twice (100, 100);
+               ckpt: the fewest steps between checkpoints (64; more when the state is big, so that saving it takes no more than about a tenth of the time); keep_mb: history to keep (all); check_first, check_every: the steps run twice (100, 100);
                for an outside program, stay: keep it running; env: its settings; door: it may read the system and use its door
   wires        its inputs and outputs, and the log behind each
   steps.log    one line per step: n, the input it read, the program, us (time), red (work), outputs or err
